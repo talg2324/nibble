@@ -19,7 +19,7 @@ Agents get API access to the editor with no MCP needed.
   </tr>
 </table>
 
-> **Status: v0.4.** Early, used daily, moving fast. Expect rough edges and breaking changes. Prebuilt for macOS (Apple silicon), Linux (x86_64) and Windows (x86_64), for local projects and SSH remotes; nibble also runs inside WSL. See [Install](#install), or [build it from source](#building-from-source).
+> **Status: v0.5.** Early, used daily, moving fast. Expect rough edges and breaking changes. Prebuilt for macOS (Apple silicon), Linux (x86_64) and Windows (x86_64), for local projects and SSH remotes; nibble also runs inside WSL. See [Install](#install), or [build it from source](#building-from-source).
 
 ## Why nibble
 
