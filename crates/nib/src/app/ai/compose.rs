@@ -85,25 +85,39 @@ pub(super) fn local_skills() -> Vec<AiSkill> {
     out
 }
 
-/// Every skill once, in menu order: a name found in several places is the most specific one's.
-pub(super) fn merge_skills(lists: [&[AiSkill]; 2]) -> Vec<AiSkill> {
-    let rank = |g: SkillGroup| match g {
+/// Which of two skills of the same name wins: the most specific place.
+fn rank(g: SkillGroup) -> u8 {
+    match g {
         SkillGroup::Repo => 0,
         SkillGroup::User => 1,
         SkillGroup::Provider => 2,
         SkillGroup::Nib => 3,
-    };
+    }
+}
+
+/// Every skill once, in menu order: a name found in several places is the most specific one's.
+pub(super) fn merge_skills(lists: [&[AiSkill]; 2]) -> Vec<AiSkill> {
     let mut all: Vec<&AiSkill> = lists.into_iter().flatten().collect();
     all.sort_by_key(|s| rank(s.group));
-    let mut out: Vec<AiSkill> = Vec::new();
-    for s in all {
-        if !out.iter().any(|o| o.name == s.name) {
-            out.push(s.clone());
-        }
-    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<AiSkill> = all.into_iter().filter(|s| seen.insert(s.name.as_str())).cloned().collect();
     out.sort_by(|a, b| (a.group, &a.name).cmp(&(b.group, &b.name)));
     out
 }
+
+/// The skill called `name` as `merge_skills` would keep it, without merging the lists.
+pub(super) fn skill_named<'a>(lists: [&'a [AiSkill]; 2], name: &str) -> Option<&'a AiSkill> {
+    lists.into_iter().flatten().filter(|s| s.name == name).min_by_key(|s| rank(s.group))
+}
+
+/// The last menu worked out, kept for the views that follow while the message stays the same
+/// (a clock ticking, a reply streaming in): ranking a big project's paths each time is slow.
+#[derive(Default)]
+pub(super) struct MenuMemo(std::cell::RefCell<Option<(MenuKey, usize, Vec<Suggest>)>>);
+
+/// What the menu was worked out from: the chat, its message, the project's listing (where it is
+/// and how long) and how many skills there were.
+type MenuKey = (u64, String, (usize, usize), (usize, usize));
 
 impl std::fmt::Debug for SlashCmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -283,7 +297,16 @@ impl App {
         if (!fresh && ai.menu_hidden) || ai.caret() < ai.input.len() {
             return (0, Vec::new(), 0);
         }
-        let (start, items) = suggest(&ai.input, self.tree.project_listing(), &self.ai_skills());
+        let listing = self.tree.project_listing();
+        let key: MenuKey = (ai.key, ai.input.clone(), (listing.as_ptr() as usize, listing.len()), (ai.local_skills.len(), ai.skills.len()));
+        let memo = ai.menu_memo.0.borrow().as_ref().filter(|(k, ..)| *k == key).map(|(_, start, items)| (*start, items.clone()));
+        let (start, items) = memo.unwrap_or_else(|| {
+            // Skills are only offered after a `/`.
+            let skills = if ai.input.contains('/') { self.ai_skills() } else { Vec::new() };
+            let (start, items) = suggest(&ai.input, listing, &skills);
+            *ai.menu_memo.0.borrow_mut() = Some((key, start, items.clone()));
+            (start, items)
+        });
         let sel = if fresh { 0 } else { ai.menu_sel.min(items.len().saturating_sub(1)) };
         (start, items, sel)
     }

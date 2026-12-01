@@ -129,6 +129,66 @@ pub(super) fn output(s: &str) -> Vec<(&str, Ink)> {
     out
 }
 
+/// The last lines of a command's output shown in the agent's terminal; the rest is counted.
+pub(super) const TAIL_LINES: usize = 200;
+/// …and no more than this many bytes of them (a few huge lines).
+pub(super) const TAIL_BYTES: usize = 32 * 1024;
+
+/// A command's output coloured once, its tail only: what the terminal drawer shows of it.
+#[derive(Debug, Default)]
+pub(super) struct Inked {
+    /// Lines left out above the tail.
+    pub skipped: usize,
+    /// Byte ranges of the output, each with its ink (newlines included, as plain).
+    pub pieces: Vec<(std::ops::Range<usize>, Ink)>,
+}
+
+/// Colour the tail of `s` (see [`TAIL_LINES`], [`TAIL_BYTES`]), as `output` would the whole.
+pub(super) fn output_tail(s: &str) -> Inked {
+    let mut start = s.len().saturating_sub(TAIL_BYTES);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(at) = s.char_indices().rev().filter(|(_, c)| *c == '\n').nth(TAIL_LINES - 1).map(|(i, _)| i + 1) {
+        start = start.max(at);
+    }
+    // At a line's start when there is one inside the byte limit.
+    if start > 0 && s.as_bytes()[start - 1] != b'\n' {
+        if let Some(nl) = s[start..].find('\n').filter(|n| start + n + 1 < s.len()) {
+            start += nl + 1;
+        }
+    }
+    let skipped = s[..start].matches('\n').count();
+    let base = s.as_ptr() as usize;
+    let pieces = output(&s[start..])
+        .into_iter()
+        .map(|(t, k)| {
+            // Every piece is a slice of `s`, but the newlines `output` adds itself.
+            let at = t.as_ptr() as usize;
+            if (base..base + s.len()).contains(&at) {
+                let a = at - base;
+                (a..a + t.len(), k)
+            } else {
+                (0..0, k)
+            }
+        })
+        .collect::<Vec<_>>();
+    // The added newlines: put back where they are in `s`.
+    let mut fixed = Vec::with_capacity(pieces.len());
+    let mut end = start;
+    for (r, k) in pieces {
+        if r.is_empty() {
+            let nl = end + s[end..].find('\n').unwrap_or(0);
+            fixed.push((nl..nl + 1, k));
+            end = nl + 1;
+        } else {
+            end = r.end;
+            fixed.push((r, k));
+        }
+    }
+    Inked { skipped, pieces: fixed }
+}
+
 fn line<'a>(l: &'a str, diff: bool, out: &mut Vec<(&'a str, Ink)>) {
     if diff {
         let ink = if ["diff --git ", "+++ ", "--- ", "index "].iter().any(|p| l.starts_with(p)) {
@@ -293,5 +353,22 @@ mod tests {
         let d = output("@@ -1 +1 @@\n-old\n+new\n ctx");
         assert_eq!(inks(d), vec![("@@ -1 +1 @@", Ink::Hunk), ("-old", Ink::Del), ("+new", Ink::Add), (" ctx", Ink::Plain)]);
         assert_eq!(output("- a list item"), vec![("- a list item", Ink::Plain)]);
+    }
+
+    #[test]
+    fn tail_is_the_same_colours_as_the_whole() {
+        let s = "src/a.rs:1: error: x\n\nok\n@@ -1 +1 @@\n+new";
+        let t = output_tail(s);
+        assert_eq!(t.skipped, 0);
+        let back: Vec<(&str, Ink)> = t.pieces.iter().map(|(r, k)| (&s[r.clone()], *k)).collect();
+        assert_eq!(back, output(s));
+        let long: String = (0..TAIL_LINES + 50).map(|i| format!("line {i}\n")).collect();
+        let t = output_tail(&long);
+        assert_eq!(t.skipped, 51, "the trailing newline makes the last (empty) line one of those kept");
+        assert_eq!(&long[t.pieces[0].0.clone()], "line 51");
+        let wide = "x".repeat(TAIL_BYTES * 2) + "\nend";
+        let t = output_tail(&wide);
+        assert_eq!(t.skipped, 1);
+        assert_eq!(&wide[t.pieces[0].0.clone()], "end");
     }
 }

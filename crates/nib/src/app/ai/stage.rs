@@ -36,6 +36,7 @@ use nib_editor::keymap::KeyChord;
 use nib_editor::Command;
 use nib_proto::{AiAgent, AiMode, AiStepKind, ClientNotify, SkillGroup};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::Duration;
 
 const RAIL: f32 = 270.0;
@@ -215,27 +216,43 @@ pub(super) fn subagents(c: &Chat) -> Vec<&Step> {
         .collect()
 }
 
-/// A step's ancestors' ids, nearest first (at most as many as the chat has steps).
-fn ancestors<'a>(c: &'a Chat, s: &'a Step) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut parent = s.parent.as_deref();
-    while let Some(p) = parent.filter(|_| out.len() < c.turns.len()) {
-        out.push(p);
-        parent = c.turns.iter().filter_map(|t| t.step.as_ref()).find(|s| s.id == p).and_then(|s| s.parent.as_deref());
-    }
-    out
+/// A chat's steps by id, made once for a view that asks about many of them (a step's parent is
+/// otherwise a search through every turn).
+pub(super) struct StepIx<'a> {
+    by_id: HashMap<&'a str, &'a Step>,
 }
 
-/// Whether a step belongs to sub-agent `id`'s thread: the sub-agent itself, what it (or a
-/// sub-agent of its own) did, and what its agent wrote to it.
-pub(super) fn in_thread(c: &Chat, s: &Step, id: &str) -> bool {
-    s.id == id || matches!(&s.kind, AiStepKind::Message { to: Some(t), .. } if t == id) || ancestors(c, s).contains(&id)
+impl<'a> StepIx<'a> {
+    pub fn of(c: &'a Chat) -> Self {
+        Self { by_id: c.turns.iter().filter_map(|t| t.step.as_ref()).map(|s| (s.id.as_str(), s)).collect() }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&'a Step> {
+        self.by_id.get(id).copied()
+    }
+
+    /// A step's ancestors' ids, nearest first (at most as many as the chat has steps).
+    fn ancestors(&self, s: &'a Step) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        let mut parent = s.parent.as_deref();
+        while let Some(p) = parent.filter(|_| out.len() < self.by_id.len()) {
+            out.push(p);
+            parent = self.get(p).and_then(|s| s.parent.as_deref());
+        }
+        out
+    }
+
+    /// Whether a step belongs to sub-agent `id`'s thread: the sub-agent itself, what it (or a
+    /// sub-agent of its own) did, and what its agent wrote to it.
+    pub fn in_thread(&self, s: &'a Step, id: &str) -> bool {
+        s.id == id || matches!(&s.kind, AiStepKind::Message { to: Some(t), .. } if t == id) || self.ancestors(s).contains(&id)
+    }
 }
 
 /// A sub-agent's state, in a word. One its harness called done is at work again while a step
 /// of its own still runs (a sub-agent woken by its own background command).
-fn sub_state(c: &Chat, s: &Step) -> (&'static str, Tone) {
-    let busy = || c.turns.iter().filter_map(|t| t.step.as_ref()).any(|x| x.done.is_none() && x.id != s.id && ancestors(c, x).contains(&s.id.as_str()));
+fn sub_state<'a>(c: &'a Chat, ix: &StepIx<'a>, s: &'a Step) -> (&'static str, Tone) {
+    let busy = || c.turns.iter().filter_map(|t| t.step.as_ref()).any(|x| x.done.is_none() && x.id != s.id && ix.ancestors(x).contains(&s.id.as_str()));
     match &s.done {
         Some(_) if busy() => ("running", Tone::Working),
         None if s.background => ("in the background", Tone::Working),
@@ -287,18 +304,18 @@ fn sub_ends_of(c: &Chat, kind: &AiStepKind, parent: Option<&str>) -> Option<(Str
 
 /// What an agent and its sub-agents say to each other, for the mailbox list: a sub-agent's
 /// brief as it starts, a message either way.
-pub(super) fn sub_mail(c: &Chat, s: &nib_proto::AiStep) -> Option<nib_proto::AiMail> {
+pub(super) fn sub_mail(c: &Chat, parent: Option<&str>, kind: &AiStepKind) -> Option<nib_proto::AiMail> {
     let agent = agent_name(c).unwrap_or_else(|| "agent".into());
-    let (from, to, text) = match &s.kind {
+    let (from, to, text) = match kind {
         AiStepKind::Agent { description, prompt, .. } if !prompt.trim().is_empty() => {
-            let from = match s.parent.as_deref() {
+            let from = match parent {
                 Some(p) => sub_name(&agent, sub_description(c, p).unwrap_or_default()),
                 None => agent.clone(),
             };
             (from, sub_name(&agent, description), prompt.clone())
         }
         AiStepKind::Message { text, .. } => {
-            let (from, to) = sub_ends_of(c, &s.kind, s.parent.as_deref())?;
+            let (from, to) = sub_ends_of(c, kind, parent)?;
             (from, to, text.clone())
         }
         _ => return None,
@@ -309,14 +326,15 @@ pub(super) fn sub_mail(c: &Chat, s: &nib_proto::AiStep) -> Option<nib_proto::AiM
 /// A sub-agent for `nib ctl state`.
 pub(super) fn sub_json(c: &Chat, s: &Step) -> Value {
     let AiStepKind::Agent { description, kind, .. } = &s.kind else { return Value::Null };
-    let steps = c.turns.iter().filter_map(|t| t.step.as_ref()).filter(|x| x.id != s.id && in_thread(c, x, &s.id)).count();
+    let ix = StepIx::of(c);
+    let steps = c.turns.iter().filter_map(|t| t.step.as_ref()).filter(|x| x.id != s.id && ix.in_thread(x, &s.id)).count();
     json!({
         "id": s.id,
         "parent": s.parent,
         "description": description,
         "kind": kind,
         "name": sub_name(&agent_name(c).unwrap_or_else(|| "agent".into()), description),
-        "state": sub_state(c, s).0,
+        "state": sub_state(c, &ix, s).0,
         "steps": steps,
         "clock": step_clock(s).map(|(c, _, _)| c),
     })
@@ -707,7 +725,7 @@ impl App {
 
     fn ai_group_color(&self, skill: &str) -> Color {
         let skill = skill.rsplit(':').next().unwrap_or(skill);
-        let g = self.ai_skills().iter().find(|s| s.name == skill).map_or(SkillGroup::Nib, |s| s.group);
+        let g = compose::skill_named([&self.ai.local_skills, &self.ai.skills], skill).map_or(SkillGroup::Nib, |s| s.group);
         self.theme.skill_group(g)
     }
 }
@@ -857,7 +875,7 @@ impl App {
                 // Loud: a skill changes what the agent does next.
                 let c = self.ai_group_color(name);
                 let name = name.rsplit(':').next().unwrap_or(name);
-                let group = self.ai_skills().iter().find(|k| k.name == name).map_or("nib", |k| k.group.label());
+                let group = compose::skill_named([&self.ai.local_skills, &self.ai.skills], name).map_or("nib", |k| k.group.label());
                 let label = row![text(format!("skill {name}")).size(12).font(mono).color(c), small(format!("loaded by the agent · {group}"), dim)].spacing(10);
                 container(label)
                     .padding(Padding { left: 8.0, top: 2.0, bottom: 2.0, right: 0.0 })
@@ -917,7 +935,7 @@ impl App {
         if prompt.trim().is_empty() {
             return None;
         }
-        let m = sub_mail(&self.ai, &nib_proto::AiStep { id: s.id.clone(), parent: s.parent.clone(), kind: s.kind.clone() })?;
+        let m = sub_mail(&self.ai, s.parent.as_deref(), &s.kind)?;
         Some(self.ai_sub_card(format!("brief:{}", s.id), m.from, m.to, prompt, 3))
     }
 
@@ -938,10 +956,11 @@ impl App {
         let (fg, dim, mono, cur_bg, accent) = (th.foreground, th.dim, self.face.font, th.current_line, th.accent);
         let none = text::Wrapping::None;
         let mut col = column![].spacing(1);
+        let ix = StepIx::of(c);
         for s in subs {
             let AiStepKind::Agent { description, kind, .. } = &s.kind else { continue };
-            let depth = ancestors(c, s).len();
-            let (state, tone) = sub_state(c, s);
+            let depth = ix.ancestors(s).len();
+            let (state, tone) = sub_state(c, &ix, s);
             let color = self.ai_tone(tone);
             // What it is doing now: its latest step still at work, else what it last said.
             let mine = |x: &&Step| x.parent.as_deref() == Some(s.id.as_str());
@@ -992,7 +1011,7 @@ impl App {
             AiStepKind::Agent { description, .. } => Some(description.clone()),
             _ => None,
         });
-        let (state, tone) = step.map(|s| sub_state(c, s)).unwrap_or(("gone", Tone::Idle));
+        let (state, tone) = step.map(|s| sub_state(c, &StepIx::of(c), s)).unwrap_or(("gone", Tone::Idle));
         let name = agent_name(c).unwrap_or_else(|| self.ai_name().to_string());
         let back = button(text(format!("← all of {name}")).size(11).color(accent)).on_press(Message::Ai(Msg::CloseThread)).padding([2, 6]).style(move |_, _| button::Style {
             border: Border { color: accent, width: 1.0, radius: 3.0.into() },
@@ -1145,8 +1164,17 @@ impl App {
         let th = &self.theme;
         let (dim, mono, size) = (th.dim, self.face.font, self.face.size.min(13.0));
         let mut col = column![].spacing(2).padding(Padding { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 });
-        for s in self.ai.turns.iter().filter_map(|t| t.step.as_ref()) {
-            let AiStepKind::Command { command, .. } = &s.kind else { continue };
+        // Its scrollback: the last commands, the earlier ones counted.
+        const KEEP: usize = 100;
+        let commands: Vec<(&Step, &str)> = self.ai.turns.iter().filter_map(|t| t.step.as_ref()).filter_map(|s| match &s.kind {
+            AiStepKind::Command { command, .. } => Some((s, command.as_str())),
+            _ => None,
+        }).collect();
+        let skip = commands.len().saturating_sub(KEEP);
+        if skip > 0 {
+            col = col.push(text(format!("… {skip} earlier commands")).size(size).font(mono).color(dim));
+        }
+        for &(s, command) in &commands[skip..] {
             let mut spans: Spans<'static> = vec![span("➜ ").color(OK)];
             spans.extend(self.ai_command_spans(command, Color::WHITE));
             col = col.push(rich_text(spans).size(size).font(mono));
@@ -1158,7 +1186,11 @@ impl App {
                 (Some(d), _) => {
                     if !d.output.is_empty() {
                         let fg = th.terminal_fg;
-                        let spans: Spans<'_> = ink::output(&d.output).into_iter().map(|(t, k)| span(t).color(self.ai_ink(k, fg))).collect();
+                        let inked = d.ink.get_or_init(|| ink::output_tail(&d.output));
+                        if inked.skipped > 0 {
+                            col = col.push(text(format!("… {} earlier lines", inked.skipped)).size(size).font(mono).color(dim));
+                        }
+                        let spans: Spans<'_> = inked.pieces.iter().map(|(r, k)| span(&d.output[r.clone()]).color(self.ai_ink(*k, fg))).collect();
                         col = col.push(rich_text(spans).size(size).font(mono));
                     }
                     if !d.ok {
@@ -1632,16 +1664,17 @@ impl App {
         if let Some(id) = thread {
             feed = feed.push(self.ai_thread_bar(id));
         }
+        let ix = StepIx::of(ai);
         for (i, t) in ai.turns.iter().enumerate() {
             if let Some(id) = thread {
-                if !t.step.as_ref().is_some_and(|s| in_thread(ai, s, id)) {
+                if !t.step.as_ref().is_some_and(|s| ix.in_thread(s, id)) {
                     continue;
                 }
             }
             let parent = t.step.as_ref().and_then(|s| s.parent.as_deref());
             if thread.is_none() && t.who == Who::Step && parent != under {
                 if let Some(p) = parent {
-                    let helper = ai.turns.iter().filter_map(|t| t.step.as_ref()).find(|s| s.id == p);
+                    let helper = ix.get(p);
                     let what = match helper.map(|h| &h.kind) {
                         Some(AiStepKind::Agent { description, .. }) => clip(description, 80),
                         _ => "a sub-agent".into(),
@@ -2121,26 +2154,35 @@ impl App {
     /// The agents tab: what the editor area shows while it is in front.
     pub(in crate::app) fn ai_stage(&self) -> Element<'_, Message> {
         let ai = &self.ai;
-        let feed = container(self.ai_feed()).width(Length::FillPortion(5)).height(Length::Fill);
+        let feed = container(crate::timing::Timed::new("ai_feed", timed("ai_feed", || self.ai_feed()))).width(Length::FillPortion(5)).height(Length::Fill);
         let body = match ai.drawer {
             None => row![feed],
             Some(s) => {
                 let side = match s {
-                    Side::Skills => self.ai_drawer(),
-                    Side::Terminal => self.ai_terminal(),
+                    Side::Skills => timed("ai_drawer", || self.ai_drawer()),
+                    Side::Terminal => timed("ai_terminal", || self.ai_terminal()),
                     Side::Prompt => self.ai_prompt_pane(),
                 };
                 row![feed, self.vrule(), container(side).width(Length::FillPortion(4)).height(Length::Fill)]
             }
         };
-        let main = column![self.ai_header(), self.hrule(), body.height(Length::Fill), self.hrule(), self.ai_footer()];
-        let content: Element<'_, Message> = if ai.fold { main.into() } else { row![self.ai_rail(), self.vrule(), main].into() };
+        let main = column![timed("ai_header", || self.ai_header()), self.hrule(), body.height(Length::Fill), self.hrule(), timed("ai_footer", || self.ai_footer())];
+        let content: Element<'_, Message> = if ai.fold { main.into() } else { row![timed("ai_rail", || self.ai_rail()), self.vrule(), main].into() };
+        let content: Element<'_, Message> = crate::timing::Timed::new("ai_stage", content).into();
         let content: Element<'_, Message> = mouse_area(container(content).width(Length::Fill).height(Length::Fill)).on_press(Message::Ai(Msg::Focus)).into();
         match self.ai_panic_dialog().or_else(|| self.ai_accept_dialog()) {
             Some(dialog) => stack![content, dialog].into(),
             None => content,
         }
     }
+}
+
+/// Build one part of the stage, its time logged as `view NAME` (see `.claude/TIMING.md`).
+fn timed<T>(name: &str, build: impl FnOnce() -> T) -> T {
+    let t0 = std::time::Instant::now();
+    let out = build();
+    crate::timing::report("view", name, t0.elapsed(), nib_proto::timing::SLOW_UI);
+    out
 }
 
 #[cfg(test)]

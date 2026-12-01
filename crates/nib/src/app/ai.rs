@@ -81,12 +81,56 @@ struct Turn {
     /// `None`: asked for, not here (yet), or not readable.
     images: HashMap<String, Option<PreviewImage>>,
     step: Option<Step>,
+    /// A reply streaming in: when it was last parsed whole, and whether text came since that
+    /// `md` only has appended as it came (see `on_reply_text`).
+    parsed: Option<Instant>,
+    stale: bool,
 }
+
+/// A reply longer than this, parsed whole for its links or formulas, is parsed whole at most
+/// once per `REPARSE` while it streams (each delta parsing it all is quadratic in its length).
+const REPARSE_FROM: usize = 8 * 1024;
+const REPARSE: Duration = Duration::from_millis(100);
 
 impl Turn {
     /// A turn shown as written: no Markdown parsed, no step.
     fn new(who: Who, text: String) -> Turn {
-        Turn { who, text, md: markdown::Content::new(), math: Default::default(), images: Default::default(), step: None }
+        Turn { who, text, md: markdown::Content::new(), math: Default::default(), images: Default::default(), step: None, parsed: None, stale: false }
+    }
+
+    /// More of a streaming reply: `t` was just added to `text`. True: it was only appended to
+    /// what is shown, for the first time since the last parse (it wants a `Msg::Settle` later).
+    fn on_reply_text(&mut self, t: &str) -> bool {
+        // A formula or a URL can span deltas, so a reply with one is parsed whole (formulas
+        // typeset are cached); a long one only every so often, the newest text appended as it
+        // came in between, until the next parse (or `settle`).
+        if !math::maybe(&self.text) && !self.text.contains("://") {
+            self.md.push_str(t);
+        } else if self.text.len() < REPARSE_FROM || self.parsed.is_none_or(|at| at.elapsed() >= REPARSE) {
+            self.parse_whole();
+        } else {
+            self.md.push_str(t);
+            return !std::mem::replace(&mut self.stale, true);
+        }
+        false
+    }
+
+    fn parse_whole(&mut self) {
+        if math::maybe(&self.text) {
+            let p = math::prepare(&self.text);
+            self.md = markdown::Content::parse(&links::autolink(&p.md));
+            self.math = p.formulas;
+        } else {
+            self.md = markdown::Content::parse(&links::autolink(&self.text));
+        }
+        (self.parsed, self.stale) = (Some(Instant::now()), false);
+    }
+
+    /// The reply has stopped coming (something else happened): parse what came last properly.
+    fn settle(&mut self) {
+        if self.stale {
+            self.parse_whole();
+        }
     }
 }
 
@@ -110,6 +154,8 @@ struct StepEnd {
     /// An edit: the first line it changed.
     line: Option<u32>,
     took: Duration,
+    /// The tail of `output` coloured for the terminal drawer: done once, the first time it shows.
+    ink: std::cell::OnceCell<ink::Inked>,
 }
 
 /// One conversation with one assistant. Several run at once; `Panel` derefs to the one shown.
@@ -617,6 +663,8 @@ pub struct Panel {
     image_zoom_delay: std::time::Duration,
     /// nib's and the user's skills, on this machine.
     local_skills: Vec<nib_proto::AiSkill>,
+    /// The `/` and `@` menu last worked out (see `compose::MenuMemo`).
+    menu_memo: compose::MenuMemo,
     /// Text selected with the mouse in the shown chat (see `select`).
     pub(in crate::app) feed_sel: select::FeedSel,
 }
@@ -666,6 +714,7 @@ impl Default for Panel {
             cloud_models: false,
             image_zoom_delay: zoom_delay(nib_editor::config::default_image_zoom_delay()),
             local_skills: Vec::new(),
+            menu_memo: Default::default(),
             feed_sel: Default::default(),
         }
     }
@@ -812,7 +861,7 @@ fn step_copy(s: &Step) -> Step {
         kind: s.kind.clone(),
         acts: s.acts.clone(),
         started: s.started,
-        done: s.done.as_ref().map(|d| StepEnd { ok: d.ok, output: String::new(), line: d.line, took: d.took }),
+        done: s.done.as_ref().map(|d| StepEnd { ok: d.ok, output: String::new(), line: d.line, took: d.took, ink: Default::default() }),
         background: s.background,
     }
 }
@@ -828,7 +877,7 @@ fn end_steps(c: &mut Chat, all: bool) {
         open.filter(|s| in_background(c, Some(&s.id))).map(|s| s.id.clone()).collect()
     };
     for s in c.turns.iter_mut().filter_map(|t| t.step.as_mut()).filter(|s| s.done.is_none() && !goes_on.contains(&s.id)) {
-        s.done = Some(StepEnd { ok: false, output: String::new(), line: None, took: s.started.elapsed() });
+        s.done = Some(StepEnd { ok: false, output: String::new(), line: None, took: s.started.elapsed(), ink: Default::default() });
     }
 }
 
@@ -919,6 +968,9 @@ pub enum Msg {
     PanicRelease,
     /// The countdowns' one-second clock.
     Clock,
+    /// A long reply streaming in was last parsed a while ago: parse what came since, if it
+    /// has stopped coming.
+    Settle,
     /// How much the shown agent may do without asking.
     Mode(AiMode),
     /// How hard the shown agent's model thinks (`Effort::Default`: the assistant's own).
@@ -1458,6 +1510,13 @@ impl App {
             }
             Msg::PanicRelease => return self.ai_release(),
             Msg::Clock => return self.ai_clock(),
+            Msg::Settle => {
+                for c in self.ai.chats.iter_mut() {
+                    if let Some(t) = c.turns.last_mut().filter(|t| t.parsed.is_some_and(|at| at.elapsed() >= REPARSE)) {
+                        t.settle();
+                    }
+                }
+            }
             Msg::Mode(mode) => {
                 if let Some(why) = self.ai_mode_refused(mode) {
                     return self.flash_warn(why);
@@ -2417,6 +2476,11 @@ impl App {
         let login_hint = self.ai_login_hint();
         let root = self.root.clone();
         let ai = &mut self.ai;
+        if !matches!(event, AiEvent::Text(_)) {
+            if let Some(t) = ai.turns.last_mut() {
+                t.settle();
+            }
+        }
         match event {
             AiEvent::Started { model, effort } => {
                 ai.model = Some(model);
@@ -2430,19 +2494,12 @@ impl App {
                 }
                 let turn = ai.turns.last_mut().expect("pushed above");
                 turn.text.push_str(&t);
-                if math::maybe(&turn.text) {
-                    // A formula can span deltas, so with math in the reply it is parsed whole
-                    // each time (typeset formulas are cached).
-                    let p = math::prepare(&turn.text);
-                    turn.md = markdown::Content::parse(&links::autolink(&p.md));
-                    turn.math = p.formulas;
-                } else if turn.text.contains("://") {
-                    // So is a reply with a URL: it is linked once whole, and can span deltas too.
-                    turn.md = markdown::Content::parse(&links::autolink(&turn.text));
+                let settle = if turn.on_reply_text(&t) {
+                    Task::perform(super::async_sleep(REPARSE), |_| Message::Ai(Msg::Settle))
                 } else {
-                    turn.md.push_str(&t);
-                }
-                return self.ai_fetch_images();
+                    Task::none()
+                };
+                return Task::batch([settle, self.ai_fetch_images()]);
             }
             AiEvent::Step(s) => {
                 // A step of a sub-agent in the background says nothing of the agent's own turn,
@@ -2467,7 +2524,7 @@ impl App {
                 };
                 let images = picture.iter().map(|p| (p.clone(), None)).collect();
                 // What an agent and its sub-agents say to each other goes in the mailbox too.
-                if let Some(m) = stage::sub_mail(ai, &s) {
+                if let Some(m) = stage::sub_mail(ai, s.parent.as_deref(), &s.kind) {
                     ai.mail_push(m);
                 }
                 ai.turns.push(Turn {
@@ -2487,7 +2544,7 @@ impl App {
             }
             AiEvent::StepDone(d) => {
                 let step = ai.turns.iter_mut().rev().filter_map(|t| t.step.as_mut()).find(|s| s.id == d.id).map(|step| {
-                    step.done = Some(StepEnd { ok: d.ok, output: d.output, line: d.line, took: step.started.elapsed() });
+                    step.done = Some(StepEnd { ok: d.ok, output: d.output, line: d.line, took: step.started.elapsed(), ink: Default::default() });
                     step_copy(step)
                 });
                 if let Some(step) = step {
@@ -3403,6 +3460,25 @@ mod tests {
             _ => None,
         })
     }
+    #[test]
+    fn a_long_reply_with_links_streams_without_parsing_whole_each_time() {
+        let para = "See https://tidepool.example/docs for the ada notes, and keep going with more words.\n\n";
+        let whole: String = para.repeat(REPARSE_FROM / para.len() + 20);
+        let mut t = Turn::new(Who::Assistant, String::new());
+        let mut wanted = 0;
+        for piece in whole.as_bytes().chunks(37) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            t.text.push_str(piece);
+            wanted += usize::from(t.on_reply_text(piece));
+        }
+        assert!(t.stale && wanted == 1, "past the length, deltas are appended until the next parse, which is asked for once");
+        t.settle();
+        assert!(!t.stale);
+        let mut fresh = Turn::new(Who::Assistant, whole.clone());
+        fresh.parse_whole();
+        assert_eq!(format!("{:?}", t.md.items()), format!("{:?}", fresh.md.items()), "settled, it is the reply parsed whole");
+    }
+
     fn event(a: &mut App, id: AiId, event: AiEvent) {
         let _ = a.on_server(ServerMsg::Notify(ServerNotify::AiEvent { id, event }));
     }
@@ -3585,7 +3661,7 @@ mod tests {
         // Its thread: only what is its.
         let _ = a.update(Message::Ai(Msg::SelectSub(0, "a2".into())));
         assert_eq!(a.ai_state_json()["thread"], "a2");
-        let shown: Vec<&str> = a.ai.turns.iter().filter_map(|t| t.step.as_ref()).filter(|x| stage::in_thread(&a.ai, x, "a2")).map(|x| x.id.as_str()).collect();
+        let shown: Vec<&str> = a.ai.turns.iter().filter_map(|t| t.step.as_ref()).filter(|x| stage::StepIx::of(&a.ai).in_thread(x, "a2")).map(|x| x.id.as_str()).collect();
         assert_eq!(shown, ["a2", "r2", "m1"]);
         // Esc goes back to the whole chat, and so does a message to the agent.
         key(&mut a, "escape");
