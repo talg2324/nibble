@@ -214,6 +214,12 @@ fn diff_now(dir: &Path, scope: DiffScope, known: Option<u64>, agents: &[(AiId, D
 }
 
 /// The ref that keeps an agent's last reviewed state from being collected, for `branch`.
+/// What `snapshot` and `round_ref` take for an agent with no branch of its own, working in the
+/// shared project folder (mailbox id `agent`): its rounds are kept apart from everyone's.
+pub fn shared_label(agent: &str) -> String {
+    format!("nib/shared/{agent}")
+}
+
 pub fn round_ref(branch: &str) -> String {
     format!("refs/nib/rounds/{}", branch.trim_start_matches("nib/"))
 }

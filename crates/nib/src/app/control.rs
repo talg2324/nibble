@@ -227,6 +227,18 @@ impl App {
                     "level" => Msg::ReviewLevel(call.str_arg("level").unwrap_or_default().to_string()),
                     "skip" => Msg::ReviewSkip,
                     "show" => Msg::ReviewShow,
+                    what @ ("agent" | "model" | "effort") => {
+                        let value = call.str_arg("value").map(str::to_string);
+                        if what == "agent" && value.as_deref().is_some_and(|v| nib_proto::AiAgent::from_id(v).is_none_or(|a| a == nib_proto::AiAgent::Grok)) {
+                            call.err("ai review agent: claude, codex, opencode, or same");
+                            return Task::none();
+                        }
+                        match what {
+                            "agent" => Msg::ReviewAgent(value),
+                            "model" => Msg::ReviewModel(value),
+                            _ => Msg::ReviewEffort(value),
+                        }
+                    }
                     "prompt" => {
                         let text = call.str_arg("text").unwrap_or_default().to_string();
                         let t = self.ai_review_prompt_set(text);

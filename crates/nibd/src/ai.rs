@@ -1153,11 +1153,17 @@ fn post_office(sessions: std::sync::Weak<Mutex<Sessions>>) {
 fn reviewer_letter(shared: &Shared, dir: &Path, from: &str, op: review::ReviewerOp) {
     let found = {
         let s = shared.lock().unwrap();
-        s.meta.iter().find(|(_, m)| m.id_name == from || m.name == from).and_then(|(id, m)| Some((*id, m.reviews.clone()?, m.tx.clone(), m.rec.clone())))
+        let root = s.root.clone();
+        s.meta.iter().find(|(_, m)| m.id_name == from || m.name == from).and_then(|(id, m)| Some((*id, m.reviews.clone()?, m.tx.clone(), m.rec.clone(), root)))
     };
-    let Some((id, reviewed, tx, rec)) = found else { return };
-    // A round keeps the agent's work as it is now, to compare the next one with.
-    let snapshot = matches!(op, review::ReviewerOp::Send).then(|| work::record(dir, &reviewed)).flatten().and_then(|r| diff::snapshot(&r.tree, &r.branch));
+    let Some((id, reviewed, tx, rec, root)) = found else { return };
+    // A round keeps the agent's work as it is now, to compare the next one with: its work
+    // tree, or (no branch of its own) the shared project folder, kept apart by its name.
+    let snapshot = match (matches!(op, review::ReviewerOp::Send), work::record(dir, &reviewed)) {
+        (false, _) => None,
+        (true, Some(r)) => diff::snapshot(&r.tree, &r.branch),
+        (true, None) => root.and_then(|root| diff::snapshot(&root, &diff::shared_label(&reviewed))),
+    };
     match review::reviewer_edit(dir, &reviewed, op, snapshot) {
         Ok(event) => {
             mail::report(dir, &reviewed, &mail::Report::Work);
@@ -3235,7 +3241,7 @@ pub fn close(sessions: &Shared, id: AiId) {
         if let Some(m) = &ended {
             crate::tokens::revoke(&m.id_name);
         }
-        let ended = ended.and_then(|m| Some((s.root.clone()?, m.scratch?)));
+        let ended = ended.and_then(|m| Some((s.root.clone()?, m.scratch?, m.id_name)));
         (s.map.remove(&id), s.frozen.remove(&id), ended)
     };
     if let Some(s) = session {
@@ -3245,8 +3251,12 @@ pub fn close(sessions: &Shared, id: AiId) {
         }
         end(s);
     }
-    if let Some((root, dir)) = ended {
-        thread::spawn(move || crate::git::remove_worktrees_under(&root, &dir));
+    if let Some((root, dir, agent)) = ended {
+        thread::spawn(move || {
+            crate::git::remove_worktrees_under(&root, &dir);
+            // The auto-review rounds of its work in the shared folder, if any.
+            let _ = crate::git::cmd(&root).args(["update-ref", "-d", &diff::round_ref(&diff::shared_label(&agent))]).output();
+        });
     }
 }
 

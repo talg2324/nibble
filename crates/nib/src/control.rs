@@ -469,6 +469,9 @@ Talk to a running nib window. Without -p/-s: $NIB_CONTROL if set, else the only 
   ai review            show the auto-review pane beside the steps
   ai review level off|low|medium|high
                        the shown agent's auto-review level (also what new agents start with)
+  ai review agent|model|effort VALUE
+                       the reviewer's assistant (claude, codex, opencode), model or thinking level;
+                       same: the reviewed agent's ([ai.review]; a new assistant resets the other two)
   ai review skip       skip the shown agent's review: the reviewer ends, the user is asked now
   ai review show       show the shown agent's reviewer, or the agent the shown reviewer reviews
   ai review prompt TEXT  the user's review prompt, [ai.review] prompt (empty: none)
@@ -681,6 +684,7 @@ fn ctl(args: &[String]) -> anyhow::Result<bool> {
         ["ai", "system" | "prompt"] => json!({ "cmd": "ai.side", "side": "system" }),
         ["ai", "review"] => json!({ "cmd": "ai.side", "side": "auto-review" }),
         ["ai", "review", "level", level] => json!({ "cmd": "ai.review", "do": "level", "level": level }),
+        ["ai", "review", what @ ("agent" | "model" | "effort"), value] => json!({ "cmd": "ai.review", "do": what, "value": if *value == "same" { None } else { Some(value) } }),
         ["ai", "review", "skip"] => json!({ "cmd": "ai.review", "do": "skip" }),
         ["ai", "review", "show"] => json!({ "cmd": "ai.review", "do": "show" }),
         ["ai", "review", "prompt", rest @ ..] => json!({ "cmd": "ai.review", "do": "prompt", "text": rest.join(" ") }),

@@ -1453,12 +1453,8 @@ impl App {
             .style(move |_: &iced::Theme, _| pick_list::Style { text_color: fg, placeholder_color: dim, handle_color: dim, background: Color::TRANSPARENT.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() } })
             .menu_style(move |_: &iced::Theme| iced::overlay::menu::Style { background: panel.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() }, text_color: fg, selected_text_color: Color::WHITE, selected_background: sel.into(), shadow: Default::default() });
         col = col.push(row![small("this agent".into(), dim), pick, small("(new agents start with the last one picked)".into(), dim)].spacing(8).align_y(Alignment::Center));
+        col = col.push(self.ai_reviewer_picks());
         let cfg = &ai.review;
-        let who = match (cfg.agent.as_deref(), cfg.model.as_deref()) {
-            (None, None) => "the same assistant and model as the agent".to_string(),
-            (a, m) => format!("{} {}", a.unwrap_or("the agent's assistant"), m.unwrap_or("")).trim().to_string(),
-        };
-        col = col.push(small(format!("Reviewer: {who} ([ai.review] agent / model / effort in config.toml)."), dim));
         // How its review stands.
         let stands = if ai.auto.under_review() {
             Some(format!("Under review{}: you are asked once the reviewer signs off.", match ai.auto.rounds { 0 => String::new(), n => format!(", round {n}") }))
@@ -1475,7 +1471,7 @@ impl App {
             }
             col = col.push(r.wrap());
         } else if level != "off" {
-            col = col.push(small("When this agent says it is done (on a branch of its own), a reviewer reads its plan and changes first, and goes back and forth with it until it signs off. Then you are asked.".into(), dim));
+            col = col.push(small("When this agent says it is done, a reviewer reads its plan and changes first, and goes back and forth with it until it signs off. Then you are asked. With worktree-per-feature off, its changes are the files nib saw it change in your folder.".into(), dim));
         }
         let editor = iced::widget::text_editor(&ai.review_prompt)
             .placeholder("What you want a reviewer to look for, in every project, e.g. “Behaviour and tests matter; don't insist on libraries or idioms.”")
@@ -1500,6 +1496,39 @@ impl App {
         column![title, self.hrule(), scrollable(col).style(crate::theme::scrollbar).height(Length::Fill)].into()
     }
 
+    /// Who reviews: the reviewer's assistant and model, on the header's switch (its dropdown,
+    /// opened for the reviewer), and its thinking level on the header's dropdown. Each is the
+    /// shown agent's until picked (`[ai.review]`).
+    fn ai_reviewer_picks(&self) -> Element<'_, Message> {
+        let th = &self.theme;
+        let cfg = &self.ai.review;
+        let picked = cfg.agent.as_deref().and_then(AiAgent::from_id);
+        let (name, model) = match picked {
+            Some(a) => {
+                let model = cfg.model.as_ref().map(|id| self.ai_models(a).iter().find(|m| &m.id == id).map_or(id.clone(), |m| m.name.clone()));
+                (a.name().to_string(), model.unwrap_or_else(|| "default model".to_string()))
+            }
+            None => ("same as the agent".to_string(), String::new()),
+        };
+        let mut r = row![text("reviewer").size(11).color(th.dim), self.ai_switch(th.agent_review, name, model, self.ai.picking && self.ai.pick_reviewer, Msg::ReviewSwitch)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        // Its levels: the picked model's, else its assistant's (the agent's, until picked).
+        let on = picked.or(self.ai.agent);
+        let levels: Vec<String> = match (on, cfg.model.as_ref().and_then(|id| on.and_then(|a| self.ai_models(a).iter().find(|m| &m.id == id)))) {
+            (_, Some(m)) if !m.efforts.is_empty() => m.efforts.clone(),
+            (Some(a), _) => a.efforts().iter().map(|s| s.to_string()).collect(),
+            (None, _) => Vec::new(),
+        };
+        if !levels.is_empty() {
+            // Its default is the agent's level.
+            let same = Some("same as the agent".to_string());
+            let current = Effort::of(&cfg.effort.clone().filter(|e| levels.contains(e)), same.clone());
+            r = r.push(self.ai_thinking(&levels, same, current, Msg::ReviewThinking));
+        }
+        r.wrap().vertical_spacing(6.0).into()
+    }
+
     /// The thinking dropdown: the levels the shown agent's assistant has, and its own default.
     /// `None` when it has none.
     fn ai_effort_pick(&self) -> Option<Element<'_, Message>> {
@@ -1507,14 +1536,21 @@ impl App {
         if levels.is_empty() {
             return None;
         }
-        let th = &self.theme;
-        let (fg, dim, panel, divider, sel) = (th.foreground, th.dim, th.panel, th.divider, th.selection);
         // Default says the level it turned out to be, once the session has said.
         let running = self.ai.running_effort.clone();
-        let options: Vec<Effort> = std::iter::once(Effort::Default(running.clone())).chain(levels.iter().map(|l| Effort::Level(l.to_string()))).collect();
         // One picked for another assistant shows as the default, which is what this one gets.
-        let current = Effort::of(&self.ai.effort.clone().filter(|e| levels.contains(e)), running);
-        let pick = pick_list(options, Some(current), |e| Message::Ai(Msg::Effort(e)))
+        let current = Effort::of(&self.ai.effort.clone().filter(|e| levels.contains(e)), running.clone());
+        Some(self.ai_thinking(&levels, running, current, Msg::Effort))
+    }
+
+    /// The thinking dropdown itself: "thinking", then the default (saying `running`, what it
+    /// turns out to be, when known) and `levels`. The header's, and the reviewer's in the
+    /// auto-review pane.
+    pub(super) fn ai_thinking<'a>(&self, levels: &[String], running: Option<String>, current: Effort, msg: fn(Effort) -> Msg) -> Element<'a, Message> {
+        let th = &self.theme;
+        let (fg, dim, panel, divider, sel) = (th.foreground, th.dim, th.panel, th.divider, th.selection);
+        let options: Vec<Effort> = std::iter::once(Effort::Default(running)).chain(levels.iter().map(|l| Effort::Level(l.to_string()))).collect();
+        let pick = pick_list(options, Some(current), move |e| Message::Ai(msg(e)))
             .text_size(11)
             .padding([2, 8])
             .style(move |_: &iced::Theme, _| pick_list::Style {
@@ -1532,7 +1568,26 @@ impl App {
                 selected_background: sel.into(),
                 shadow: Default::default(),
             });
-        Some(row![text("thinking").size(11).color(dim), pick].spacing(8).align_y(Alignment::Center).into())
+        row![text("thinking").size(11).color(dim), pick].spacing(8).align_y(Alignment::Center).into()
+    }
+
+    /// The header's assistant / model switch: a dot in `dot`'s colour, the assistant, the model,
+    /// and ▾ (▴ while its dropdown is `open`); pressing it sends `msg`. The header's, and the
+    /// reviewer's in the auto-review pane.
+    pub(super) fn ai_switch<'a>(&self, dot: Color, name: String, model: String, open: bool, msg: Msg) -> Element<'a, Message> {
+        let th = &self.theme;
+        let (dim, fg, divider) = (th.dim, th.foreground, th.divider);
+        let picked = row![text("●").size(9).color(dot), text(name).size(12).color(fg), text(model).size(11).color(dim), text(if open { "▴" } else { "▾" }).size(11).color(dim)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        button(picked)
+            .on_press(Message::Ai(msg))
+            .padding([2, 6])
+            .style(move |_: &iced::Theme, status: button::Status| {
+                let hot = open || matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style { border: Border { color: if hot { divider } else { Color::TRANSPARENT }, width: 1.0, radius: 4.0.into() }, ..Default::default() }
+            })
+            .into()
     }
 
     fn ai_header(&self) -> Element<'_, Message> {
@@ -1559,15 +1614,8 @@ impl App {
             head = head.push(key("◂".into(), dim, Msg::Fold));
         }
         let (state, tone) = state_of(ai);
-        let arrow = if ai.picking { "▴" } else { "▾" };
         let model = if ai.agent.is_some() { self.ai_model_label() } else { String::new() };
-        let picked = row![text("●").size(9).color(self.ai_tone(tone)), text(self.ai_name()).size(12).color(fg), text(model).size(11).color(dim), text(arrow).size(11).color(dim)]
-            .spacing(8)
-            .align_y(Alignment::Center);
-        let switch = button(picked).on_press(Message::Ai(Msg::Switch)).padding([2, 6]).style(move |_: &iced::Theme, status: button::Status| {
-            let hot = ai.picking || matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style { border: Border { color: if hot { th.divider } else { Color::TRANSPARENT }, width: 1.0, radius: 4.0.into() }, ..Default::default() }
-        });
+        let switch = self.ai_switch(self.ai_tone(tone), self.ai_name().to_string(), model, ai.picking && !ai.pick_reviewer, Msg::Switch);
         head = head.push(switch).push(text(state).size(11).color(self.ai_tone(tone))).push(space::horizontal());
         // How much it may do unasked: one of four, the current one lit.
         let (panel, divider, sel) = (th.panel, th.divider, th.selection);

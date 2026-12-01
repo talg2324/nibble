@@ -32,6 +32,8 @@ pub struct Auto {
     pub rounds: u32,
     /// The agent has the reviewer's last round and has not said it is done again.
     pub answering: bool,
+    /// The work reviewed has no branch: its files in the shared project folder.
+    pub shared: bool,
     /// The review's threads, and how many are open, as last heard.
     pub threads: u32,
     pub open: u32,
@@ -64,11 +66,13 @@ impl Auto {
             n => format!("{n} rounds"),
         };
         let threads = format!("{} thread{} · {} accepted · {} open", self.threads, if self.threads == 1 { "" } else { "s" }, self.threads - self.open.min(self.threads), self.open);
-        Some(match end {
+        let s = match end {
             End::Approved(_) => format!("Auto-reviewed ({}): signed off after {rounds} · {threads}", self.level),
             End::Skipped => format!("Auto-review ({}) skipped by you after {rounds} · {threads}", self.level),
             End::Limit => format!("Auto-review ({}): not signed off after {rounds} · {threads}: you decide", self.level),
-        })
+        };
+        // No branch: what was reviewed is the files nib saw it change in the user's folder.
+        Some(if self.shared { format!("{s} · reviewed in your folder: the files nib saw it change; your own and other agents' edits there may show") } else { s })
     }
 }
 
@@ -110,7 +114,21 @@ impl App {
     /// when auto-review is on for it and its work is on a branch of its own. `None`: not held.
     pub(super) fn ai_review_hold(&mut self, i: usize, id: AiId, f: &AiFinished) -> Option<Task<Message>> {
         let c = &self.ai.chats[i];
-        if c.auto.reviews.is_some() || c.auto.level == "off" || !f.stray.is_empty() || self.diff_branch(id).is_none() {
+        if c.auto.reviews.is_some() || c.auto.level == "off" {
+            return None;
+        }
+        // Its work: on a branch of its own, or (worktree-per-feature off) the files it changed in
+        // the shared folder. With it on, files left there are refused at accepting instead.
+        let branch = self.diff_branch(id).is_some();
+        let shared = !branch && !self.ai.wpf && !f.stray.is_empty();
+        if !branch && !shared {
+            // Nothing to review: said so, and asked as before.
+            if f.stray.is_empty() {
+                self.ai.chats[i].turns.push(Turn::new(Who::Review, "not auto-reviewed: it changed no files nib knows of".to_string()));
+            }
+            return None;
+        }
+        if branch && !f.stray.is_empty() {
             return None;
         }
         let level = c.auto.level.clone();
@@ -119,6 +137,7 @@ impl App {
             // A new review (the first, or after the user sent it back to work): counted afresh.
             (c.auto.rounds, c.auto.end) = (0, None);
         }
+        c.auto.shared = shared;
         c.auto.held = Some(f.clone());
         c.auto.answering = false;
         c.turns.push(Turn::new(Who::Done, f.text()));
@@ -147,15 +166,23 @@ impl App {
         let cfg = self.ai.review.clone();
         let c = &self.ai.chats[i];
         let agent = cfg.agent.as_deref().and_then(AiAgent::from_id).or(c.agent).unwrap_or(AiAgent::Claude);
-        let chosen = cfg.model.clone().or_else(|| (Some(agent) == c.agent).then(|| c.chosen.clone()).flatten());
+        // A model picked with no assistant of its own counts only when this agent's assistant has
+        // it (it was picked from another agent's list).
+        let picked = cfg.model.clone().filter(|m| cfg.agent.is_some() || self.ai_models(agent).iter().any(|x| &x.id == m));
+        let chosen = picked.or_else(|| (Some(agent) == c.agent).then(|| c.chosen.clone()).flatten());
         let effort = cfg.effort.clone().or_else(|| c.effort.clone());
         let task = c.turns.iter().find(|t| t.who == Who::User).map(|t| t.text.clone()).unwrap_or_default();
         let name = super::stage::agent_name(c).unwrap_or_else(|| "the agent".to_string());
         let reviewed = c.key;
         let key = self.ai.next_key;
         self.ai.next_key += 1;
+        let place = if c.auto.shared {
+            format!("\n\nIt has no branch of its own (worktree-per-feature is off): its work is the files nib saw it change in the user's project folder ({}), where the user's own and other agents' edits may show too.", f.stray.join(", "))
+        } else {
+            String::new()
+        };
         let brief = format!(
-            "(nib: review the work of {name} at scrutiny {level}.)\n\nThe task it was given:\n{task}\n\nWhat it says it did:\n{}\n\n\
+            "(nib: review the work of {name} at scrutiny {level}.)\n\nThe task it was given:\n{task}\n\nWhat it says it did:\n{}{place}\n\n\
              Start with `nib-review work` (where its work is, and the git commands that show it) and `nib-review plan`. \
              Comment with `nib-review comment`, then `nib-review send`, or sign off with `nib-review approve`.",
             f.text()
@@ -264,23 +291,45 @@ impl App {
         let Some(c) = self.ai.chats.get_mut(i).filter(|c| c.auto.reviews.is_none()) else { return Task::none() };
         c.auto.level = level.clone();
         self.ai.review.level = level.clone();
-        let prompt = self.ai.review.prompt.clone();
-        Task::batch([self.ai_save_review(level.clone(), prompt), self.flash_info(format!("auto-review: {level}"))])
+        Task::batch([self.ai_save_review(), self.flash_info(format!("auto-review: {level}"))])
     }
 
     /// The user's review prompt is now `text` (`nib ctl ai review prompt`): saved.
     pub(in crate::app) fn ai_review_prompt_set(&mut self, text: String) -> Task<Message> {
         let prompt = Some(text.trim().to_string()).filter(|p| !p.is_empty());
         self.ai.review_prompt = iced::widget::text_editor::Content::with_text(prompt.as_deref().unwrap_or_default());
-        self.ai.review.prompt = prompt.clone();
+        self.ai.review.prompt = prompt;
         self.ai.review_save_seq += 1;
-        self.ai_save_review(self.ai.review.level.clone(), prompt)
+        self.ai_save_review()
     }
 
-    /// Write `[ai.review] level` and `prompt` to config.toml, off the UI thread.
-    pub(super) fn ai_save_review(&self, level: String, prompt: Option<String>) -> Task<Message> {
+    /// The reviewer's assistant (`None`: the reviewed agent's): its model and thinking level go
+    /// back to that assistant's own, as the ones picked may not be its. Saved.
+    pub(super) fn ai_review_agent(&mut self, agent: Option<String>) -> Task<Message> {
+        (self.ai.picking, self.ai.pick_reviewer) = (false, false);
+        if self.ai.review.agent != agent {
+            (self.ai.review.agent, self.ai.review.model, self.ai.review.effort) = (agent, None, None);
+        }
+        self.ai_save_review()
+    }
+
+    /// The reviewer's model (`None`: the reviewed agent's, or its assistant's own). Saved.
+    pub(super) fn ai_review_model(&mut self, model: Option<String>) -> Task<Message> {
+        self.ai.review.model = model;
+        self.ai_save_review()
+    }
+
+    /// The reviewer's thinking level (`None`: the reviewed agent's). Saved.
+    pub(super) fn ai_review_effort(&mut self, effort: Option<String>) -> Task<Message> {
+        self.ai.review.effort = effort;
+        self.ai_save_review()
+    }
+
+    /// The `[ai.review]` choices to config.toml, off the UI thread.
+    pub(super) fn ai_save_review(&self) -> Task<Message> {
+        let r = self.ai.review.clone();
         Task::perform(
-            async move { nib_editor::Config::save_ai_review(&level, prompt.as_deref()).err().map(|e| format!("{e:#}")) },
+            async move { nib_editor::Config::save_ai_review(&r).err().map(|e| format!("{e:#}")) },
             |e| Message::Ai(Msg::Saved(e)),
         )
     }
@@ -298,6 +347,8 @@ mod tests {
         assert_eq!(a.summary().unwrap(), "Auto-reviewed (medium): signed off after 2 rounds · 3 threads · 2 accepted · 1 open");
         a.end = Some(End::Limit);
         assert!(a.summary().unwrap().ends_with("you decide"));
+        a.shared = true;
+        assert!(a.summary().unwrap().contains("· reviewed in your folder"));
         let p = reviewer_prompt(&ReviewConfig { prompt: Some("No Rust idioms.".into()), ..Default::default() }, "low");
         assert!(p.contains("Scrutiny: low") && p.ends_with("No Rust idioms."));
     }

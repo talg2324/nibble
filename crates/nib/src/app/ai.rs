@@ -639,6 +639,9 @@ pub struct Panel {
     checking: bool,
     /// The assistant / model dropdown is open (none is ready, or the user asked to switch).
     picking: bool,
+    /// It was opened from the auto-review pane: what is picked is the reviewer's
+    /// (`[ai.review] agent` / `model`), not the shown agent's.
+    pick_reviewer: bool,
     /// The assistant whose models the dropdown shows; `None`: the one in use.
     tab: Option<AiAgent>,
     /// The dropdown row the arrow keys are on (0: Default, then the models); `None`: the one in
@@ -713,6 +716,7 @@ impl Default for Panel {
             agents: None,
             checking: false,
             picking: false,
+            pick_reviewer: false,
             tab: None,
             pick_sel: None,
             last: None,
@@ -1063,6 +1067,15 @@ pub enum Msg {
     ReviewPrompt(iced::widget::text_editor::Action),
     /// The review prompt was last edited at this `review_save_seq`: save it if nothing came after.
     SaveReviewPrompt(u64),
+    /// The reviewer's assistant, model or thinking level (`None`: the reviewed agent's; for the
+    /// model with an assistant of its own, that assistant's default).
+    ReviewAgent(Option<String>),
+    ReviewModel(Option<String>),
+    ReviewEffort(Option<String>),
+    /// The reviewer's thinking dropdown (`Effort::Default`: the agent's).
+    ReviewThinking(Effort),
+    /// Open (or close) the assistant / model dropdown for the reviewer.
+    ReviewSwitch,
     /// Skip the shown agent's review (or the one the shown reviewer does): the user is asked now.
     ReviewSkip,
     /// Show the shown agent's reviewer, or the agent the shown reviewer reviews.
@@ -1482,6 +1495,7 @@ impl App {
             }
             Msg::Switch if self.ai.picking => {
                 self.ai.picking = false;
+                self.ai.pick_reviewer = false;
                 self.ai.pull_focus = false;
                 self.ai.confirm_delete = None;
             }
@@ -1489,6 +1503,18 @@ impl App {
             Msg::Tab(agent) => {
                 self.ai.tab = Some(agent);
                 self.ai.pick_sel = None;
+            }
+            // Picked for the reviewer: its assistant and model, not this agent's.
+            Msg::Use(AiAgent::Grok, _) if self.ai.pick_reviewer => {
+                return self.flash_warn("Grok can't review: nib runs it read-only, so it can't use nib-review");
+            }
+            Msg::Use(agent, model) if self.ai.pick_reviewer => {
+                (self.ai.picking, self.ai.pick_reviewer) = (false, false);
+                if self.ai.review.agent.as_deref() != Some(agent.id()) {
+                    self.ai.review.effort = None;
+                }
+                (self.ai.review.agent, self.ai.review.model) = (Some(agent.id().to_string()), model);
+                return self.ai_save_review();
             }
             Msg::Use(agent, model) => {
                 self.focus = Focus::Ai;
@@ -1607,8 +1633,20 @@ impl App {
                 if seq == self.ai.review_save_seq {
                     let prompt = Some(self.ai.review_prompt.text().trim().to_string()).filter(|p| !p.is_empty());
                     self.ai.review.prompt = prompt.clone();
-                    return self.ai_save_review(self.ai.review.level.clone(), prompt);
+                    return self.ai_save_review();
                 }
+            }
+            Msg::ReviewAgent(a) => return self.ai_review_agent(a),
+            Msg::ReviewModel(m) => return self.ai_review_model(m),
+            Msg::ReviewEffort(e) => return self.ai_review_effort(e),
+            Msg::ReviewThinking(e) => return self.ai_review_effort(e.level()),
+            Msg::ReviewSwitch if self.ai.picking && self.ai.pick_reviewer => {
+                (self.ai.picking, self.ai.pick_reviewer) = (false, false);
+            }
+            Msg::ReviewSwitch => {
+                let t = self.ai_pick();
+                self.ai.pick_reviewer = true;
+                return t;
             }
             Msg::ReviewSkip => return self.ai_review_skip(self.ai.cur),
             Msg::ReviewShow => {
@@ -1749,6 +1787,7 @@ impl App {
     /// Open the assistant / model dropdown on the one in use.
     pub(super) fn ai_pick(&mut self) -> Task<Message> {
         self.ai.picking = true;
+        self.ai.pick_reviewer = false;
         self.ai.tab = None;
         self.ai.pick_sel = None;
         // What's installed (and its models) may have changed since.
@@ -1836,7 +1875,16 @@ impl App {
     /// the first ready one.
     fn ai_shown_tab(&self) -> Option<AiAgent> {
         let agents = self.ai.agents.as_ref()?;
-        Some(self.ai.tab.or(self.ai.agent).or_else(|| agents.iter().find(|i| i.ready()).map(|i| i.agent)).unwrap_or(AiAgent::ALL[0]))
+        Some(self.ai.tab.or(self.ai_pick_target().0).or_else(|| agents.iter().find(|i| i.ready()).map(|i| i.agent)).unwrap_or(AiAgent::ALL[0]))
+    }
+
+    /// What the dropdown has picked now: the shown agent's assistant and model, or (opened for
+    /// the reviewer) the reviewer's (`None`: the agent's).
+    fn ai_pick_target(&self) -> (Option<AiAgent>, Option<String>) {
+        if self.ai.pick_reviewer {
+            return (self.ai.review.agent.as_deref().and_then(AiAgent::from_id), self.ai.review.model.clone());
+        }
+        (self.ai.agent, self.ai.chosen.clone())
     }
 
     /// The dropdown's model rows for `agent`: Default (`None`), then its models.
@@ -1848,7 +1896,8 @@ impl App {
 
     /// The row the arrow keys are on in the dropdown: the one moved to, else the model in use.
     fn ai_pick_cursor(&self, agent: AiAgent, rows: &[Option<String>]) -> usize {
-        let current = || (self.ai.agent == Some(agent)).then(|| rows.iter().position(|r| *r == self.ai.chosen)).flatten();
+        let (on, chosen) = self.ai_pick_target();
+        let current = || (on == Some(agent)).then(|| rows.iter().position(|r| *r == chosen)).flatten();
         self.ai.pick_sel.or_else(current).unwrap_or(0).min(rows.len().saturating_sub(1))
     }
 
@@ -2296,6 +2345,7 @@ impl App {
                 },
             })).collect::<Vec<_>>(),
             "review_prompt": ai.review_prompt.text().trim_end(),
+            "reviewer": { "agent": ai.review.agent, "model": ai.review.model, "effort": ai.review.effort },
             "input": ai.input,
             "caret": ai.input[..ai.caret()].chars().count(),
             "menu": self.ai_menu_items().1.iter().map(|s| match s {
@@ -3174,6 +3224,19 @@ impl App {
             );
             tabs = tabs.push(tab);
         }
+        // Opened for the reviewer: say so, and offer the agent's own as a choice too.
+        if ai.pick_reviewer {
+            let same = ai.review.agent.is_none();
+            let b = button(row![text(if same { "●" } else { " " }).size(10).color(accent).width(12), text("same as the agent it reviews").size(12).color(fg)].spacing(6).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .padding([3, 6])
+                .on_press(Message::Ai(Msg::ReviewAgent(None)))
+                .style(move |_: &iced::Theme, status: button::Status| button::Style {
+                    background: (same || matches!(status, button::Status::Hovered)).then(|| sel_bg.into()),
+                    ..Default::default()
+                });
+            col = col.push(text("THE REVIEWER'S ASSISTANT AND MODEL").size(10).color(th.agent_review)).push(b);
+        }
         col = col.push(tabs);
         let Some(info) = agents.iter().find(|i| i.agent == shown) else {
             return col.into();
@@ -3186,7 +3249,8 @@ impl App {
             });
             if busy { b } else { b.on_press(Message::Ai(msg)) }
         };
-        let in_use = ai.agent == Some(shown) && matches!(ai.session, Session::Ready(_) | Session::Starting);
+        let (target, target_model) = self.ai_pick_target();
+        let in_use = target == Some(shown) && (ai.pick_reviewer || matches!(ai.session, Session::Ready(_) | Session::Starting));
         // OpenCode comes with Ollama: one without the other is set up with the same button.
         let ollama = info.ollama.as_ref();
         let no_ollama = ollama.is_some_and(|o| !o.installed);
@@ -3220,7 +3284,7 @@ impl App {
 
         if info.ready() {
             // "Default" first: whatever it's set up with.
-            let current = |id: Option<&str>| in_use && ai.chosen.as_deref() == id;
+            let current = |id: Option<&str>| in_use && target_model.as_deref() == id;
             let listed = shown_models(info, ai.cloud_models);
             // The row the arrow keys are on: lit and outlined, like a hovered one.
             let cursor = self.ai_pick_cursor(shown, &self.ai_pick_rows(shown));
@@ -3984,9 +4048,25 @@ mod tests {
         let mut a = chatting();
         a.ai.chats[0].auto.level = "low".into();
         say(&mut a, "add a sum");
-        // Not on a branch: nothing to review, asked as before.
+        // Not on a branch and nothing changed: nothing to review, said so, asked as before.
         event(&mut a, 7, done());
         assert!(a.ai.accepting && a.ai.chats.len() == 1);
+        assert!(a.ai.turns.iter().any(|t| t.who == Who::Review && t.text.contains("not auto-reviewed")));
+        key(&mut a, "esc");
+        // Worktree-per-feature on and files left in the shared folder: not reviewed; accepting
+        // sends it back to move them, as before.
+        let stray = AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), stray: vec!["calc.py".into()] });
+        event(&mut a, 7, stray.clone());
+        assert!(a.ai.accepting && a.ai.chats.len() == 1 && !a.ai.auto.under_review());
+        key(&mut a, "esc");
+        // Off: those files are its work, reviewed where they are.
+        a.ai.wpf = false;
+        event(&mut a, 7, stray);
+        assert!(!a.ai.accepting && a.ai.auto.under_review() && a.ai.auto.shared && a.ai.chats.len() == 2);
+        assert!(a.ai.chats[1].queued.as_deref().is_some_and(|b| b.contains("no branch of its own") && b.contains("(calc.py)")));
+        let _ = a.update(Message::Ai(Msg::ReviewSkip));
+        assert!(a.ai.accepting && a.ai.auto.summary().unwrap().contains("reviewed in your folder"));
+        a.ai.wpf = true;
         key(&mut a, "esc");
         say(&mut a, "go on");
         let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
@@ -4036,6 +4116,51 @@ mod tests {
         assert_eq!(a.ai.chats.len(), 2);
         let _ = a.ai_kill(0);
         assert!(a.ai.chats.iter().all(|c| c.auto.reviews.is_none()));
+    }
+
+    /// The reviewer's assistant, model and thinking level are picked in the auto-review pane:
+    /// another assistant resets the other two; the reviewer opens on what was picked, and a
+    /// model picked with no assistant of its own counts only where the agent's assistant has it.
+    #[test]
+    fn the_reviewer_runs_on_the_assistant_and_model_picked_in_the_pane() {
+        let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), ..Default::default() });
+        let mut a = chatting();
+        a.ai.chats[0].auto.level = "medium".into();
+        let _ = a.update(Message::Ai(Msg::ReviewModel(Some("not-claudes".into()))));
+        let _ = a.update(Message::Ai(Msg::ReviewEffort(Some("high".into()))));
+        assert_eq!((a.ai.review.model.as_deref(), a.ai.review.effort.as_deref()), (Some("not-claudes"), Some("high")));
+        say(&mut a, "add a sum");
+        let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
+        event(&mut a, 7, AiEvent::Work(work));
+        event(&mut a, 7, done());
+        let r = &a.ai.chats[1];
+        assert_eq!((r.agent, r.chosen.as_deref(), r.effort.as_deref()), (Some(AiAgent::Claude), None, Some("high")), "not one of Claude Code's models: its own");
+        let _ = a.update(Message::Ai(Msg::ReviewSkip));
+        // The header's dropdown, opened from the pane, picks the reviewer's; the agent keeps its own.
+        let _ = a.update(Message::Ai(Msg::ReviewSwitch));
+        assert!(a.ai.picking && a.ai.pick_reviewer);
+        let _ = a.update(Message::Ai(Msg::Use(AiAgent::Grok, None)));
+        assert!(a.ai.picking && a.ai.review.agent.is_none(), "Grok can't review");
+        let _ = a.update(Message::Ai(Msg::Use(AiAgent::OpenCode, Some("ollama/m".into()))));
+        assert!(!a.ai.picking && !a.ai.pick_reviewer && a.ai.agent == Some(AiAgent::Claude));
+        assert_eq!((a.ai.review.agent.as_deref(), a.ai.review.model.as_deref(), a.ai.review.effort.as_deref()), (Some("opencode"), Some("ollama/m"), None));
+        let _ = a.update(Message::Ai(Msg::ReviewThinking(Effort::Level("high".into()))));
+        assert_eq!(a.ai.review.effort.as_deref(), Some("high"));
+        // Opened from the header again, it is the agent's.
+        let _ = a.update(Message::Ai(Msg::ReviewSwitch));
+        let _ = a.update(Message::Ai(Msg::Switch));
+        let _ = a.update(Message::Ai(Msg::Switch));
+        assert!(a.ai.picking && !a.ai.pick_reviewer);
+        let _ = a.update(Message::Ai(Msg::Switch));
+        let _ = a.update(Message::Ai(Msg::ReviewAgent(Some("codex".into()))));
+        assert_eq!((a.ai.review.agent.as_deref(), a.ai.review.model.as_deref(), a.ai.review.effort.as_deref()), (Some("codex"), None, None), "a new assistant starts from its own");
+        let _ = a.update(Message::Ai(Msg::ReviewModel(Some("gpt-6".into()))));
+        key(&mut a, "esc");
+        say(&mut a, "more");
+        event(&mut a, 7, done());
+        let r = a.ai.chats.iter().find(|c| c.auto.reviews.is_some()).unwrap();
+        assert_eq!((r.agent, r.chosen.as_deref()), (Some(AiAgent::Codex), Some("gpt-6")));
+        assert_eq!(a.ai_state_json()["reviewer"]["agent"], "codex");
     }
 
     #[test]

@@ -337,7 +337,8 @@ pub fn cli(args: &[String]) -> i32 {
     };
     // An auto-reviewer: its commands are about the work it reviews.
     if let Some(reviewed) = std::env::var("NIB_REVIEWS").ok().filter(|r| !r.is_empty()) {
-        return crate::cli::print(reviewer_run(&mailbox, &agent, &reviewed, args));
+        let root = std::env::var_os("NIB_ROOT").map(PathBuf::from);
+        return crate::cli::print(reviewer_run(&mailbox, &agent, &reviewed, root.as_deref(), args));
     }
     crate::cli::print(run(&mailbox, &agent, args))
 }
@@ -350,8 +351,9 @@ fn lines_of(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// `cli` for an auto-reviewer with mailbox id `me`, reviewing the work of `agent`.
-pub fn reviewer_run(mailbox: &Path, me: &str, agent: &str, args: &[String]) -> (String, i32) {
+/// `cli` for an auto-reviewer with mailbox id `me`, reviewing the work of `agent`; `root`: the
+/// project folder (`$NIB_ROOT`), where an agent with no branch works.
+pub fn reviewer_run(mailbox: &Path, me: &str, agent: &str, root: Option<&Path>, args: &[String]) -> (String, i32) {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let k = kept(mailbox, agent);
     let rec = work::record(mailbox, agent);
@@ -366,18 +368,39 @@ pub fn reviewer_run(mailbox: &Path, me: &str, agent: &str, args: &[String]) -> (
     };
     let find = |id: &str| k.review.comments.iter().find(|c| c.id == id);
     match words.as_slice() {
-        ["work"] => {
-            let Some(r) = rec else { return ("the agent has no branch of its own: there is nothing to review".to_string(), 1) };
-            let mut out = format!(
-                "branch: {}\nbase:   {}\ntree:   {}\nwhole work:  git -C {} diff {}...{}   (and git -C {} status for what is not committed: run git diff there too)\n",
-                r.branch, r.base, r.tree.display(), r.tree.display(), r.base, r.branch, r.tree.display()
-            );
-            if let Some(since) = &k.since {
-                out.push_str(&format!("since the last round ({}): git -C {} diff {}\n", k.review.round, r.tree.display(), since));
+        ["work"] => match rec {
+            Some(r) => {
+                let mut out = format!(
+                    "branch: {}\nbase:   {}\ntree:   {}\nwhole work:  git -C {} diff {}...{}   (and git -C {} status for what is not committed: run git diff there too)\n",
+                    r.branch, r.base, r.tree.display(), r.tree.display(), r.base, r.branch, r.tree.display()
+                );
+                if let Some(since) = &k.since {
+                    out.push_str(&format!("since the last round ({}): git -C {} diff {}\n", k.review.round, r.tree.display(), since));
+                }
+                out.push_str("Read files there, never in the project folder. Do not change any file.");
+                (out, 0)
             }
-            out.push_str("Read files there, never in the project folder. Do not change any file.");
-            (out, 0)
-        }
+            // No branch of its own (worktree-per-feature is off): its work is the files nib saw
+            // it change in the shared project folder.
+            None => {
+                let Some(root) = root else { return ("nib-review: NIB_ROOT is not set".to_string(), 2) };
+                let files = mail::stray(mailbox, agent, root);
+                if files.is_empty() {
+                    return ("the agent has no branch of its own and nib saw it change no file that is still changed: there is nothing to review. Sign off with `nib-review approve` and say so.".to_string(), 0);
+                }
+                let list = files.join(" ");
+                let mut out = format!(
+                    "no branch: worktree-per-feature is off, and the agent changed the user's project folder directly.\nfolder: {}\nfiles:  {}\n        (the files nib saw it change; nib's attribution is a best guess when agents run commands at the same time)\n\
+                     its work:  git -C {} diff HEAD -- {list}   (a new file shows only in git -C {} status: read it whole)\n",
+                    root.display(), files.join(", "), root.display(), root.display()
+                );
+                if let Some(since) = &k.since {
+                    out.push_str(&format!("since the last round ({}): git -C {} diff {since} -- {list}\n", k.review.round, root.display()));
+                }
+                out.push_str("The diff against HEAD also holds the user's own uncommitted edits to these files, and other agents': review what the task asked for, and say in a comment when you cannot tell whose a change is. Accepting commits nothing. Do not change any file.");
+                (out, 0)
+            }
+        },
         ["plan"] => match work::plan(mailbox, agent) {
             Some(plan) => (plan.lines().enumerate().map(|(i, l)| format!("{:>4}  {l}", i + 1)).collect::<Vec<_>>().join("\n"), 0),
             None => ("the agent recorded no plan".to_string(), 0),
@@ -405,10 +428,11 @@ pub fn reviewer_run(mailbox: &Path, me: &str, agent: &str, args: &[String]) -> (
                         Some((p, l)) if lines_of(l).is_some() => (p, lines_of(l)),
                         _ => (*at, None),
                     };
-                    let Some(r) = &rec else { return ("the agent has no branch of its own: there is nothing to review".to_string(), 1) };
-                    let file = r.dir.join(path);
+                    // Its work tree, or (no branch) the shared project folder.
+                    let Some(at) = rec.as_ref().map(|r| r.dir.clone()).or_else(|| root.map(Path::to_path_buf)) else { return ("nib-review: NIB_ROOT is not set".to_string(), 2) };
+                    let file = at.join(path);
                     if lines.is_some() && !file.is_file() {
-                        return (format!("nib-review: no file {path} in the agent's work tree ({})", r.dir.display()), 1);
+                        return (format!("nib-review: no file {path} in {}", at.display()), 1);
                     }
                     if let Some((a, b)) = lines {
                         let n = fs::read_to_string(&file).map(|t| t.lines().count() as u32).unwrap_or(0);
@@ -585,7 +609,9 @@ mod tests {
         let (agent, me) = ("claude-1", "claude-2");
         mail::make_own(&mailbox, agent).unwrap();
         mail::make_own(&mailbox, me).unwrap();
-        let go = |args: &[&str]| reviewer_run(&mailbox, me, agent, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let tree = dir.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        let go = |args: &[&str]| reviewer_run(&mailbox, me, agent, Some(&tree), &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         // What it posts, carried out as the daemon would.
         let carry = || -> Vec<Option<AiReview>> {
             mail::collect(&mailbox)
@@ -597,7 +623,9 @@ mod tests {
                 .collect()
         };
 
-        assert_eq!(go(&["work"]).1, 1, "no branch: nothing to review");
+        // No branch, and nothing nib saw it change: nothing to review, said so.
+        let (out, code) = go(&["work"]);
+        assert!(code == 0 && out.contains("nothing to review"), "{out}");
         assert_eq!(go(&["comment", "--plan", "1", "why?"]).1, 1, "no plan yet");
         work::set_plan(&mailbox, agent, "# Add sum\n\n1. write it\n").unwrap();
         assert!(go(&["plan"]).0.contains("   3  1. write it"));
@@ -630,6 +658,55 @@ mod tests {
         assert_eq!(kept(&mailbox, agent).review.comments[2].resolved_by, USER);
         edit(&mailbox, agent, ReviewOp::Resolve { comment: "c3".into(), resolved: false }).unwrap();
         assert_eq!(kept(&mailbox, agent).review.comments[2].resolved_by, "");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An agent with no branch (worktree-per-feature off): the reviewer is shown the files nib
+    /// saw it change in the shared folder, comments on them there, and its rounds snapshot that
+    /// folder under the agent's own name, to show what changed since.
+    #[test]
+    fn a_reviewer_of_an_agent_with_no_branch_reviews_its_files_in_the_shared_folder() {
+        let dir = std::env::temp_dir().join(format!("nibd-review-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (mailbox, root) = (dir.join("mailbox"), dir.join("root"));
+        fs::create_dir_all(&root).unwrap();
+        let sh = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output().is_ok_and(|o| o.status.success());
+        if !sh(&["init", "-q", "-b", "trunk"]) {
+            return; // no git on this machine
+        }
+        for args in [&["config", "user.name", "T"][..], &["config", "user.email", "t@example.com"], &["config", "commit.gpgsign", "false"]] {
+            assert!(sh(args));
+        }
+        fs::write(root.join("calc.py"), "def sum(xs):\n    return 0\n").unwrap();
+        fs::write(root.join("notes.md"), "mine\n").unwrap();
+        assert!(sh(&["add", "-A"]) && sh(&["commit", "-q", "-m", "first"]));
+        let (agent, me) = ("claude-1", "claude-2");
+        mail::make_own(&mailbox, agent).unwrap();
+        mail::make_own(&mailbox, me).unwrap();
+        // It changed calc.py; the user changed notes.md, which is not its.
+        fs::write(root.join("calc.py"), "def sum(xs):\n    return sum(xs)\n").unwrap();
+        fs::write(root.join("notes.md"), "mine, edited\n").unwrap();
+        let entry = |id: &str, files: Vec<String>| mail::Entry { id: id.into(), name: id.into(), assistant: "Claude Code".into(), model: None, task: "t".into(), busy: false, files, mode: "auto".into() };
+        mail::write_roster(&mailbox, &[entry(agent, vec!["calc.py".into()]), entry(me, vec![])]);
+        let go = |args: &[&str]| reviewer_run(&mailbox, me, agent, Some(&root), &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+
+        let (out, code) = go(&["work"]);
+        assert!(code == 0 && out.starts_with("no branch: worktree-per-feature is off") && out.contains("files:  calc.py\n") && out.contains("diff HEAD -- calc.py") && !out.contains("notes.md"), "{out}");
+        assert!(!out.contains("since the last round"));
+        assert_eq!(go(&["comment", "--on", "calc.py:2", "Recursion."]).1, 0);
+        assert_eq!(go(&["comment", "--on", "gone.py:2", "?"]).1, 1);
+        // Carried out, then sent with the folder as it is, kept under the agent's name.
+        for l in mail::collect(&mailbox) {
+            if let Ok(Report::Review(op)) = serde_json::from_str::<Report>(&l.text) {
+                reviewer_edit(&mailbox, agent, op, None).unwrap();
+            }
+        }
+        let snap = crate::diff::snapshot(&root, &crate::diff::shared_label(agent)).expect("a snapshot");
+        assert!(sh(&["rev-parse", "--verify", "-q", "refs/nib/rounds/shared/claude-1"]));
+        assert!(matches!(reviewer_edit(&mailbox, agent, ReviewerOp::Send, Some(snap.clone())).unwrap(), Some(AiReview::Sent { round: 1, .. })));
+        assert!(go(&["work"]).0.contains(&format!("since the last round (1): git -C {} diff {snap} -- calc.py", root.display())));
+        let c = load(&mailbox, agent, &root).comments.remove(0);
+        assert_eq!((c.path.as_deref(), c.anchor.as_str()), (Some("calc.py"), "    return sum(xs)"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

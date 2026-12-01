@@ -911,21 +911,32 @@ impl Config {
         })
     }
 
-    /// Write `[ai.review] level` and `prompt` (`None` / the default: removed).
-    pub fn save_ai_review(level: &str, prompt: Option<&str>) -> anyhow::Result<PathBuf> {
+    /// Write `[ai.review]`'s `level`, `prompt` and the reviewer's `agent`, `model`, `effort`
+    /// (a default or `None`: removed). Its `levels` are the user's to write by hand.
+    pub fn save_ai_review(r: &ReviewConfig) -> anyhow::Result<PathBuf> {
         Self::edit(|doc| {
             let ai = table(doc, "ai");
+            let fields: [(&str, Option<&str>); 5] = [
+                ("level", Some(r.level.as_str()).filter(|l| *l != default_review_level())),
+                ("prompt", r.prompt.as_deref()),
+                ("agent", r.agent.as_deref()),
+                ("model", r.model.as_deref()),
+                ("effort", r.effort.as_deref()),
+            ];
             if !ai.get("review").is_some_and(|i| i.is_table()) {
-                if level == default_review_level() && prompt.is_none() {
+                if fields.iter().all(|(_, v)| v.is_none()) {
                     return Ok(());
                 }
                 ai["review"] = toml_edit::Item::Table(toml_edit::Table::new());
             }
             let t = ai["review"].as_table_mut().expect("just ensured");
-            if level == default_review_level() { t.remove("level"); } else { t["level"] = toml_edit::value(level); }
-            match prompt {
-                Some(p) => t["prompt"] = toml_edit::value(p),
-                None => { t.remove("prompt"); }
+            for (k, v) in fields {
+                match v {
+                    Some(v) => t[k] = toml_edit::value(v),
+                    None => {
+                        t.remove(k);
+                    }
+                }
             }
             Ok(())
         })
@@ -982,6 +993,8 @@ root = "~/code"
         assert!(shipped.profiles.is_empty(), "the example adds no connections");
         assert!(shipped.ai.worktree_per_feature && shipped.ai.pick_model, "defaults, untouched");
         assert_eq!(shipped.ai.review, ReviewConfig::default(), "auto-review: medium, nib's prompts");
+        let own: Config = toml::from_str("[ai.review]\nagent = \"codex\"\nmodel = \"gpt-6\"\n[ai.review.levels.low]\nrounds = 3\n").unwrap();
+        assert_eq!((own.ai.review.agent.as_deref(), own.ai.review.model.as_deref(), own.ai.review.level_rounds("low"), own.ai.review.level_rounds("high")), (Some("codex"), Some("gpt-6"), 3, 4));
         let c: Config = toml::from_str(LIVED_IN).unwrap();
         assert_eq!(
             c.profiles["gpu"].target().unwrap(),
