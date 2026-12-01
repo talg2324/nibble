@@ -2,9 +2,11 @@
 //! client shows (branch, user, history, changes) and the few operations it can ask for.
 
 use nib_proto::{GitBlameCommit, GitChange, GitCommit, GitInfo, GitOp, GitRepo};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,8 +39,61 @@ pub(crate) fn cmd(dir: &Path) -> Command {
 /// config defines (global, system: Git LFS) are left alone, as are the standard Git LFS
 /// commands in the repository's config (`git lfs install --local`). `None`: a filter name that
 /// cannot be turned off from the command line; the caller then runs nothing.
+///
+/// Remembered per folder while the repository's config files read the same (byte for byte), so
+/// the poll's git commands don't each start two `git config` first; see [`config_key`].
 pub(crate) fn guard(dir: &Path) -> Option<Vec<String>> {
-    guard_env(dir, &[])
+    /// Folder -> (its [`config_key`], the guard found with it).
+    type Seen = HashMap<PathBuf, (u64, Option<Vec<String>>)>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let Some(key) = config_key(dir) else { return guard_env(dir, &[]) };
+    if let Some((k, g)) = SEEN.lock().ok().and_then(|m| m.as_ref()?.get(dir).cloned()) {
+        if k == key {
+            return g;
+        }
+    }
+    let g = guard_env(dir, &[]);
+    if let Ok(mut m) = SEEN.lock() {
+        m.get_or_insert_with(HashMap::new).insert(dir.to_path_buf(), (key, g.clone()));
+    }
+    g
+}
+
+/// A hash of what the repository's config files that `guard` reads (`--local`, `--worktree`)
+/// hold, read straight from disk (no process). `None`: don't remember the guard for `dir`:
+/// - no `.git` found above it, or `dir` is inside a `.git` folder;
+/// - git is pointed elsewhere by the environment (`GIT_DIR`, `GIT_CONFIG…`);
+/// - a config includes another file (`[include]`, `[includeIf]`), which can change without
+///   this one changing.
+fn config_key(dir: &Path) -> Option<u64> {
+    if std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(|k| k == "GIT_DIR" || k == "GIT_COMMON_DIR" || k.starts_with("GIT_CONFIG"))) {
+        return None;
+    }
+    if dir.components().any(|c| c.as_os_str() == ".git") {
+        return None;
+    }
+    let dot = dir.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
+    // A linked work tree (or a submodule): `.git` is a file naming the real one.
+    let git_dir = if dot.is_dir() {
+        dot.clone()
+    } else {
+        let text = std::fs::read_to_string(&dot).ok()?;
+        let named = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
+        dot.parent()?.join(named)
+    };
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(c) => git_dir.join(c.trim()),
+        Err(_) => git_dir.clone(),
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for file in [common.join("config"), git_dir.join("config.worktree")] {
+        let text = std::fs::read(&file).unwrap_or_default();
+        if String::from_utf8_lossy(&text).to_ascii_lowercase().contains("[include") {
+            return None;
+        }
+        (&file, &text).hash(&mut h);
+    }
+    Some(h.finish())
 }
 
 /// [`guard`] for git run with `env` (`GIT_DIR` and the like).

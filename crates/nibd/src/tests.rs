@@ -302,6 +302,18 @@ fn tree_snapshot_file_operations_and_staging() {
     let plain = tree::snapshot(&work, None, true, &[]);
     if !plain.repo {
         assert_eq!(paths(&plain), [".gitignore", "src", "target", "src/a.rs", "src/deep", "target/debug", "src/deep/b.rs", "target/debug/big"]);
+        // What tools make is listed, not entered: by marker file whatever its name, or by name.
+        std::fs::write(work.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+        std::fs::create_dir_all(work.join("env/lib")).unwrap();
+        std::fs::write(work.join("env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::create_dir_all(work.join("src/node_modules/tidepool")).unwrap();
+        let made = tree::snapshot(&work, None, true, &[]);
+        assert_eq!(paths(&made), [".gitignore", "env", "src", "target", "src/a.rs", "src/deep", "src/node_modules", "src/deep/b.rs"]);
+        assert!(made.entries.as_ref().unwrap().iter().filter(|e| ["env", "target", "src/node_modules"].contains(&e.path.as_str())).all(|e| e.ignored));
+        assert_eq!(paths(&tree::snapshot(&work, None, true, &["target".into()])).len(), 10, "unfolded: one level of it");
+        std::fs::remove_file(work.join("target/CACHEDIR.TAG")).unwrap();
+        std::fs::remove_dir_all(work.join("env")).unwrap();
+        std::fs::remove_dir_all(work.join("src/node_modules")).unwrap();
     }
     let sh = |args: &[&str]| {
         std::process::Command::new("git").arg("-C").arg(&work).args(args).output().is_ok_and(|o| o.status.success())
@@ -532,6 +544,26 @@ fn a_repositorys_own_config_runs_nothing_in_the_background() {
 
 /// What the user's Git LFS needs is not turned off, and what the folder adds is.
 #[cfg(unix)]
+#[test]
+fn a_remembered_guard_follows_the_config() {
+    let dir = std::env::temp_dir().join(format!("nibd-git-guard-seen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let sh = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().is_ok_and(|o| o.status.success());
+    if !sh(&["init", "-q"]) {
+        return;
+    }
+    let first = git::guard(&dir.join("sub")).unwrap();
+    assert_eq!(git::guard(&dir.join("sub")).unwrap(), first, "asked again, unchanged");
+    // A filter added after the guard was remembered is turned off on the very next ask.
+    assert!(sh(&["config", "filter.tidepool.clean", "x"]));
+    let g = git::guard(&dir.join("sub")).unwrap().join(" ");
+    assert!(g.contains("filter.tidepool.clean="), "{g}");
+    assert!(sh(&["config", "filter.x=y.clean", "z"]));
+    assert_eq!(git::guard(&dir.join("sub")), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_guard_turns_off_the_folders_filters_not_git_lfs() {
     let dir = std::env::temp_dir().join(format!("nibd-git-guard-lfs-{}", std::process::id()));

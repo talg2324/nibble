@@ -46,6 +46,16 @@ pub fn files(root: &Path, max: usize) -> (Vec<String>, bool) {
     (entries.into_iter().filter(|e| !e.dir && !e.ignored).map(|e| e.path).collect(), truncated)
 }
 
+/// Folders named for what tools make (dependencies, caches), whatever made them.
+const GENERATED: [&str; 7] = ["node_modules", "__pycache__", ".tox", ".nox", ".gradle", ".next", ".terraform"];
+
+/// With no git to say what is ignored (the root is not in a repository): a folder a tool made,
+/// listed but not entered, as an ignored one is. `CACHEDIR.TAG` marks cargo's `target/` and
+/// most tools' caches, `pyvenv.cfg` a Python virtualenv, whatever the folder is called.
+fn looks_generated(dir: &Path, name: &str) -> bool {
+    GENERATED.contains(&name) || dir.join("CACHEDIR.TAG").is_file() || dir.join("pyvenv.cfg").is_file()
+}
+
 /// Everything under `root` except `.git`; ignored folders are listed but not entered unless
 /// they are in `open` (everything inside an ignored folder is ignored too, so a folder in there
 /// is entered only when it is open as well). `dot_dirs: false`: folders whose name starts with
@@ -83,8 +93,12 @@ fn walk(
             if out.len() >= max {
                 return (out, true);
             }
-            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            let is_ignored = in_ignored || ignored.is_some_and(|s| s.contains(&path));
+            let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let is_ignored = in_ignored
+                || match ignored {
+                    Some(s) => s.contains(&path),
+                    None => enter && looks_generated(&dir.join(&name), &name),
+                };
             if enter && (!is_ignored || open.contains(&path)) {
                 queue.push_back((path.clone(), is_ignored));
             }

@@ -166,6 +166,9 @@ pub struct Tree {
     /// The last listing the daemon sent (it leaves it out while nothing was added or removed).
     listing: Vec<TreeEntry>,
     stamp: Option<u64>,
+    /// git's view the entries were built with (a snapshot with the same is not built again).
+    changes: Vec<GitChange>,
+    upstream: Vec<String>,
     loaded: bool,
     truncated: bool,
     repo: bool,
@@ -297,11 +300,15 @@ fn build(listing: &[TreeEntry], changes: &[GitChange], upstream: &[String]) -> V
             }
             emit(cx, path, depth + 1, out);
             let end = out.len();
+            // The children only: a folder's counts already add up everything under it.
             let mut sum = [0u32; 6];
-            for e in out[at + 1..end].iter().filter(|e| !e.dir) {
+            let mut j = at + 1;
+            while j < end {
+                let e = &out[j];
                 for (s, n) in sum.iter_mut().zip([e.files, e.dirty, e.staged, e.unstaged, e.fresh, e.upstream]) {
                     *s += n;
                 }
+                j = e.end;
             }
             let e = &mut out[at];
             e.end = end;
@@ -349,7 +356,21 @@ impl Tree {
         (!d.is_empty()).then_some(d.as_str())
     }
 
-    fn apply(&mut self, snap: TreeSnapshot) {
+    /// Take a snapshot in. `false`: it says what the tree already shows (the usual answer to the
+    /// poll), and nothing was rebuilt.
+    fn apply(&mut self, snap: TreeSnapshot) -> bool {
+        let same = self.loaded
+            && snap.entries.is_none()
+            && self.stamp == Some(snap.stamp)
+            && self.truncated == snap.truncated
+            && self.repo == snap.repo
+            && self.ahead == snap.ahead
+            && self.behind == snap.behind
+            && self.changes == snap.changes
+            && self.upstream == snap.upstream;
+        if same {
+            return false;
+        }
         let keep = self.cursor_path().map(str::to_string);
         if let Some(entries) = snap.entries {
             self.listing = entries;
@@ -360,6 +381,8 @@ impl Tree {
         self.ahead = snap.ahead;
         self.behind = snap.behind;
         self.entries = build(&self.listing, &snap.changes, &snap.upstream);
+        self.changes = snap.changes;
+        self.upstream = snap.upstream;
         self.index = self.entries.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         self.loaded = true;
         let index = &self.index;
@@ -369,12 +392,20 @@ impl Tree {
             (reveal, keep) => {
                 // Not listed yet: the next snapshot has it.
                 self.reveal = reveal;
-                if let Some(p) = keep.filter(|p| self.cursor_path() != Some(p.as_str())) {
-                    self.go_to(&p);
+                if let Some(p) = keep {
+                    // One walk of the rows: where the cursor's entry is now, if it moved.
+                    let rows = self.rows();
+                    let still = self.row_entry(rows.get(self.cur)).is_some_and(|e| e.path == p);
+                    let at = (!still).then(|| rows.iter().position(|r| self.row_entry(Some(r)).is_some_and(|e| e.path == p))).flatten();
+                    if let Some(at) = at {
+                        self.cur = at;
+                        self.anchor = at;
+                    }
                 }
             }
         }
         self.clamp();
+        true
     }
 
     /// The entry has something for the current lens.
@@ -654,10 +685,11 @@ impl App {
         }
         // A failed query leaves the last known tree on screen.
         if let Ok(Response::Tree(snap)) = result {
-            self.tree.apply(snap);
+            // Unchanged (the usual answer to the poll): the rows are as they were. `apply` has
+            // clamped the cursor already.
+            let changed = self.tree.apply(snap);
             let visible = self.tree_visible_rows();
-            self.tree.clamp();
-            if self.tree.cur < self.tree.top || self.tree.cur >= self.tree.top + visible {
+            if changed && (self.tree.cur < self.tree.top || self.tree.cur >= self.tree.top + visible) {
                 self.tree.follow(visible);
             }
         }
