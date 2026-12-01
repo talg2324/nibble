@@ -121,6 +121,7 @@ scripts/build/build.sh        # release client + Linux daemons into dist/
 | `nib-mail` | the mailbox agents use to talk to each other and to say they're done | inside an agent's commands |
 | `nib-app` | registers, starts, stops and reads the project's apps | inside an agent's commands |
 | `nib-web` | reads and operates a page of the project's app in the window's web tab | inside an agent's commands |
+| `nib-doc` | reads a Word (.docx) or PDF document a reviewer sent back (text by line, comments, tracked changes) and replies, resolves, comments, accepts or rejects | inside an agent's commands |
 | `nib grammar` | add or remove syntax highlighting for a language | the machine you sit at |
 | `nib gif` | turns a GIF into one contact sheet of its frames, since models only see a GIF's first frame | anywhere |
 
@@ -138,6 +139,7 @@ The window and the daemon speak a small typed protocol (length-prefixed msgpack)
 - **Servers**: the project's backend, frontend, TensorBoard or notebook server, started by nibble instead of kept alive in a split terminal. See [Apps](#apps).
 - **Git**: branch and last commit in the status strip; a panel for fetch, pull, push, commit, stash, staging, changes and history.
 - **Viewers**: images (including animated), CSV/TSV as a sortable table, PDFs with links and outline, live Markdown and HTML preview with LaTeX math and Mermaid diagrams.
+- **Reviewed documents**: a Word document (.docx) opens read-only as its text, one line per paragraph, with tracked changes and comment anchors marked; it switches between its changes marked, accepted, and as it was before them. A .docx or PDF tab shows its comments and their replies beside it (**Comments**); clicking one goes to its place. Agents read and answer the same documents with `nib-doc`.
 - **Remote**: type a host into the SSH panel and press Enter. The window switches to that machine in place, with no new window. Passwords and 2FA codes are asked for in the window. Unknown host keys are refused until you check the fingerprint. `nib @name` opens a saved connection from the command line.
 - **Scratch and NIBDIR**: every project gets a throwaway scratch folder and a persistent `NIBDIR` on the code's machine, shown at the bottom of the file tree. Agents and terminals get them as `$NIB_SCRATCH` and `$NIBDIR`, so generated files stay out of your repo.
 - **Settings**: fonts, colours (click any token in the code to change its colour), window size and keyboard shortcuts, all saved to one TOML file.
@@ -217,6 +219,7 @@ nibble ships its own [agent skills](.skills) as plain, editable `SKILL.md` files
 | [`nib-artifacts`](.skills/nib-artifacts/SKILL.md) | put scratch files, plots and logs in scratch or NIBDIR, not in your repo |
 | [`nib-app`](.skills/nib-app/SKILL.md) | register the project's apps for you, and start, restart and read them through nibble instead of launching its own |
 | [`nib-web`](.skills/nib-web/SKILL.md) | look at and operate a page of the project's app in the web tab instead of asking for a browser |
+| [`nib-doc`](.skills/nib-doc/SKILL.md) | read a reviewer's Word or PDF document by line, with its comments and tracked changes, and answer them, instead of unzipping XML or running a PDF library |
 | [`nib-ai`](.skills/nib-ai/SKILL.md) | run local models and sub-agents with `nib ai` instead of hand-written glue |
 | [`nib-upstream`](.skills/nib-upstream/SKILL.md) | turn a nibble bug into a draft PR or an issue you approve (opt-in: `--upstream`) |
 
