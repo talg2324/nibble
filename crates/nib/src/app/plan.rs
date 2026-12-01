@@ -9,6 +9,7 @@
 use super::code::MarkdownViewer;
 use super::comment::{self, Comment, Comments};
 use super::Message;
+use crate::math;
 use iced::advanced::widget::{operate, operation, Id as WidgetId, Operation};
 use iced::widget::{column, container, markdown, mouse_area, row, text};
 use iced::{Border, Color, Element, Length, Padding, Rectangle, Task, Vector};
@@ -25,6 +26,9 @@ pub struct Row {
     /// How deep in lists it is (0: not a list item).
     depth: usize,
     md: markdown::Content,
+    /// Its math and Mermaid diagrams, typeset (`crate::math`): a diagram is one row, so it is
+    /// commented on whole.
+    math: math::Formulas,
 }
 
 /// What became of a plan the user was asked to approve.
@@ -83,7 +87,19 @@ pub enum PlanMsg {
 
 impl Plan {
     pub fn new(text: &str) -> Self {
-        let rows = split(text).into_iter().map(|p| Row { start_line: p.start_line, end_line: p.end_line, depth: p.depth, md: markdown::Content::parse(&p.source(text)) }).collect();
+        let rows = split(text)
+            .into_iter()
+            .map(|p| {
+                let src = p.source(text);
+                let (md, math) = if math::maybe(&src) {
+                    let m = math::prepare(&src);
+                    (markdown::Content::parse(&m.md), m.formulas)
+                } else {
+                    (markdown::Content::parse(&src), math::Formulas::default())
+                };
+                Row { start_line: p.start_line, end_line: p.end_line, depth: p.depth, md, math }
+            })
+            .collect();
         Plan { text: text.to_string(), rows, comments: Comments::default(), sel: None, home: None, back: None, open: true, outcome: None, changed: vec![], removed: vec![] }
     }
 
@@ -483,7 +499,6 @@ impl Look {
 /// what it publishes.
 pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) -> Message + Copy + 'a) -> Element<'a, Message> {
     let c = look.comment;
-    let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: None, images: None, blocks: None };
     let draft = plan.comments.draft.as_ref().filter(|_| live);
     let sel = plan.sel.filter(|_| live).map(|(a, b)| (a.min(b), a.max(b)));
     let mut col = column![];
@@ -515,6 +530,7 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
             _ => ("", c.dim),
         };
         let gutter = container(text(mark).size(c.size + 3.0).color(color)).width(Length::Fixed(14.0));
+        let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: Some(&r.math), images: None, blocks: None };
         let body = container(markdown::view_with(r.md.items(), look.markdown, &viewer)).padding(Padding { left: r.depth.saturating_sub(1) as f32 * 22.0, ..Padding::ZERO }).width(Length::Fill);
         let tint = if picked || in_draft {
             Some(look.lit)
@@ -675,6 +691,16 @@ mod tests {
         let deep = "- a\n  - b\n    more of b\n";
         assert_eq!(split(deep)[1].source(deep), "- b\n  more of b", "its later lines keep only their indent past the marker");
         assert_eq!(Plan::new(PLAN).title(), "Cache the fetches");
+    }
+
+    #[test]
+    fn a_mermaid_block_is_one_row_drawn_as_a_diagram() {
+        let p = Plan::new("# Map\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nThen $x$.\n");
+        assert_eq!(p.rows.len(), 3, "the diagram is one row");
+        let diagrams: Vec<bool> = p.rows[1].math.values().map(|f| f.diagram).collect();
+        assert_eq!(diagrams, [true]);
+        assert!(p.rows[0].math.is_empty());
+        assert_eq!(p.rows[2].math.len(), 1, "math in a row is typeset too");
     }
 
     #[test]

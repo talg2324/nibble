@@ -1051,6 +1051,16 @@ impl Watch {
                     if work::set_plan(dir, &m.id_name, &ask.what).is_ok() {
                         mail::report(dir, &m.id_name, &mail::Report::Work);
                     }
+                    // Approval can't wait on it: the agent hears what is wrong, and `nib-work
+                    // start` holds it to a plan that passes.
+                    let problems = s.root.as_deref().map(|r| crate::plancheck::check(r, &ask.what)).unwrap_or_default();
+                    if !problems.is_empty() {
+                        let text = format!(
+                            "The diagrams in the plan you handed over do not hold, so nib-work start will refuse until you record a fixed plan with nib-work plan (nib-work skill, \"Draw the change\"):\n{}",
+                            problems.join("\n")
+                        );
+                        let _ = mail::post(dir, &mail::Letter { from: mail::NIB.into(), to: m.name.clone(), text, at: 0 });
+                    }
                 }
             }
             _ => {}

@@ -2882,6 +2882,8 @@ name = "nibd"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "merman-core",
+ "merman-model",
  "nib-proto",
  "nucleo",
  "portable-pty",

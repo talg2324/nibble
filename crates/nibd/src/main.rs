@@ -23,6 +23,7 @@ mod jobs;
 mod lsp;
 mod ollama;
 mod places;
+mod plancheck;
 mod pty;
 mod rpc;
 mod review;

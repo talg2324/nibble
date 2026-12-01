@@ -59,8 +59,52 @@ decision the user already made, a small mechanical change. And only in `mode: au
 other mode the user approves every plan.
 
 Write the plan as Markdown: a `# title` that says what will be done (it names your work),
-what you found, the changes you will make and where, and how you will check them. Short: what
-a reviewer needs to hold your changes against.
+what you found, the changes you will make and where (with a change map when it crosses a
+boundary: below), and how you will check them. Short: what a reviewer needs to hold your
+changes against.
+
+### Draw the change
+
+Steps in a list say in what order you will work; a reviewer wants to see **where the change
+sits**: what it touches, which boundaries it crosses, what flows differently after. Draw that
+as a Mermaid change map in the plan (a ` ```mermaid ` block; nib draws it in the chat and in
+the Review tab, beside your changes).
+
+- **When:** required when the change crosses a package (its own `Cargo.toml`, `package.json`,
+  `pyproject.toml`, `go.mod`) or a process boundary. Optional inside one. Never for a
+  one-file fix.
+- **Two levels.** *Project level*: processes, packages, stores, services, and how they talk; no
+  control flow. *Code level*: `path::symbol` nodes, with conditions and loops where the logic
+  is the point. One of each at most per part; split a diagram past 20 nodes.
+- **Nodes are real things, edges real relations** (calls, data flow, reads, writes, IPC). The
+  steps stay in prose: a flowchart of your plan's steps is not a change map.
+- **Code nodes** are plain boxes labelled with a path from the project's folder, or
+  `path::symbol`, and exactly one class: `:::new`, `:::changed`, `:::removed` or `:::context`.
+  Anything outside the project: `:::ext`.
+- **Shapes**, only these: `cyl` data store, `cloud` remote service, `{…}` condition (exactly
+  two exits, `-- true -->` and `-- false -->`), `doc` file or config on disk, `h-cyl` queue or
+  stream, `("…")` / `(["…"])` process, service or actor. A loop is a `subgraph` with
+  `class L loop`. A `sequenceDiagram` suits an exchange between processes.
+- **No colours:** no `classDef`, `style` or `linkStyle`. nib draws the classes.
+
+```mermaid
+flowchart LR
+  subgraph tided["tided (daemon)"]
+    S["crates/tided/src/serve.rs::serve"]:::context
+    P["crates/tided/src/pool.rs::Pool::fill"]:::changed
+    D["crates/tided/src/drain.rs"]:::new
+  end
+  DB@{ shape: cyl, label: "pool.db" }
+  U(["tide CLI"]):::ext
+  U -- request --> S --> P -- writes --> DB
+  P -- "when full" --> D
+```
+
+nib checks the diagrams: `nib-work plan` refuses a plan whose code nodes name paths or symbols
+that are not there (or are, when marked `:::new`), that uses other shapes or colours, or that
+names files in several packages with no diagram; `nib-work start` holds a plan you handed over
+for approval to the same. **Before you hand a plan over, run `nib-work check FILE`** and fix
+what it says.
 
 **To hand it over** (Claude Code): load the plan tools if they are deferred
 (`ToolSearch` with `select:EnterPlanMode,ExitPlanMode`), call `EnterPlanMode`, research, then

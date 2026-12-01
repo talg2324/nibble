@@ -271,7 +271,9 @@ fn slug(s: &str) -> String {
 }
 
 const USAGE: &str = "usage:
-  nib-work plan FILE|-                  record your plan (Markdown; - reads it from stdin). Run it again when the plan changes
+  nib-work plan FILE|-                  record your plan (Markdown; - reads it from stdin). Run it again when the plan changes.
+                                        Refused while its Mermaid diagrams do not hold (made-up paths, shapes, …)
+  nib-work check FILE|-                 check a plan's diagrams without recording it (before you hand it over)
   nib-work start SLUG [--fix] [--carry] make your own branch (nib/feat/SLUG, or nib/fix/SLUG) in your own work tree, and print where to work.
                                         --carry: also move what you already changed in the shared project folder into it
   nib-work carry                        move what you changed in the shared project folder into your work tree
@@ -316,13 +318,21 @@ pub fn run(ctx: &Ctx, args: &[String], stdin: impl FnOnce() -> std::io::Result<S
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let told = || mail::report(&ctx.mailbox, &ctx.agent, &Report::Work);
     match words.as_slice() {
-        ["plan", file] => {
+        [verb @ ("plan" | "check"), file] => {
             let text = if *file == "-" { stdin() } else { fs::read_to_string(file) };
             let text = match text {
                 Ok(t) if !t.trim().is_empty() => t,
-                Ok(_) => return ("nib-work plan: the plan is empty".to_string(), 1),
-                Err(e) => return (format!("nib-work plan: {file}: {e}"), 1),
+                Ok(_) => return (format!("nib-work {verb}: the plan is empty"), 1),
+                Err(e) => return (format!("nib-work {verb}: {file}: {e}"), 1),
             };
+            let problems = crate::plancheck::check(&ctx.root, &text);
+            if !problems.is_empty() {
+                let what = if *verb == "plan" { "not recorded" } else { "it would not be recorded" };
+                return (format!("nib-work {verb}: {what}; fix its diagrams (nib-work skill, \"Draw the change\"):\n{}", problems.join("\n")), 1);
+            }
+            if *verb == "check" {
+                return ("the plan passes: record it (nib-work plan) or hand it over".to_string(), 0);
+            }
             if let Err(e) = set_plan(&ctx.mailbox, &ctx.agent, &text) {
                 return (format!("nib-work plan: {e}"), 1);
             }
@@ -532,8 +542,13 @@ fn start(ctx: &Ctx, name: &str, fix: bool) -> Result<Record, String> {
     if let Some(r) = record(&ctx.mailbox, &ctx.agent) {
         return Err(format!("you already have a branch, {}, in {}", r.branch, r.dir.display()));
     }
-    if plan(&ctx.mailbox, &ctx.agent).is_none() {
+    let Some(text) = plan(&ctx.mailbox, &ctx.agent) else {
         return Err("record your plan first: nib-work plan FILE".to_string());
+    };
+    // A plan handed over for approval is recorded as it is; its diagrams are held to it here.
+    let problems = crate::plancheck::check(&ctx.root, &text);
+    if !problems.is_empty() {
+        return Err(format!("your plan's diagrams do not hold (nib-work skill, \"Draw the change\"); fix them and record it again with nib-work plan:\n{}", problems.join("\n")));
     }
     let slug = slug(name);
     if slug.is_empty() {
@@ -694,6 +709,21 @@ mod tests {
         assert_eq!(go(&["status"]).1, 0);
         let (out, code) = go(&["start", "Add Sum"]);
         assert!(code == 1 && out.contains("plan first"), "{out}");
+
+        // A diagram naming a file that is not there: check and plan refuse it, and a plan
+        // recorded anyway (as one handed over for approval is) holds start back.
+        let bad = "# Plan\n\n```mermaid\nflowchart LR\n  A[\"nope.rs\"]:::changed\n```\n";
+        let with = |args: &[&str], text: &str| run(&ctx, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), || Ok(text.to_string()));
+        let (out, code) = with(&["check", "-"], bad);
+        assert!(code == 1 && out.contains("`nope.rs` is not in the project"), "{out}");
+        let (out, code) = with(&["plan", "-"], bad);
+        assert!(code == 1 && out.contains("not recorded"), "{out}");
+        assert_eq!(plan(&mailbox, "claude-1"), None);
+        set_plan(&mailbox, "claude-1", bad).unwrap();
+        let (out, code) = go(&["start", "Add Sum"]);
+        assert!(code == 1 && out.contains("do not hold") && out.contains("nope.rs"), "{out}");
+        assert_eq!(with(&["check", "-"], "# Plan\n\n```mermaid\nflowchart LR\n  A[\"a.txt\"]:::changed\n```\n").1, 0);
+
         assert_eq!(go(&["plan", "-"]).1, 0);
         assert_eq!(plan(&mailbox, "claude-1").as_deref(), Some("# Plan\n1. do it\n"));
         assert_eq!(state(&mailbox, "claude-1").branch, None);
