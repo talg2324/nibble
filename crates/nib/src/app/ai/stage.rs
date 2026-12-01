@@ -1510,6 +1510,12 @@ impl App {
             1 => "1 comment".into(),
             n => format!("{n} comments"),
         };
+        // What changed since the version sent back before it (highlighted in the plan).
+        let changes = match (p.changes(), p.has_removed()) {
+            (0, false) => String::new(),
+            (0, true) => "rows removed since last version".into(),
+            (n, _) => format!("{n} changed since last version"),
+        };
         let on = move |m: PlanMsg| Message::Ai(Msg::Plan(key.to_string(), m));
         let bold = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
         if !live {
@@ -1526,7 +1532,7 @@ impl App {
             };
             let fold = if p.open { "▾" } else { "▸" };
             let head = button(
-                row![small(fold.into(), dim), text("Plan").size(12).font(bold).color(fg), container(small(p.title_text(), fg).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true), small(comments, dim), small(word.into(), c)]
+                row![small(fold.into(), dim), text("Plan").size(12).font(bold).color(fg), container(small(p.title_text(), fg).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true), small(changes, th.warn), small(comments, dim), small(word.into(), c)]
                     .spacing(8)
                     .align_y(Alignment::Center),
             )
@@ -1541,7 +1547,7 @@ impl App {
             return container(body).padding([6, 10]).width(Length::Fill).style(move |_| container::Style { border: Border { color: Color { a: 0.5, ..edge }, width: 1.0, radius: 6.0.into() }, ..Default::default() }).into();
         }
         // Waiting for the user: the whole plan, rendered, then how to answer it.
-        let head = row![text("Plan for your approval").size(12).font(bold).color(th.warn), space::horizontal(), small(comments, accent)].align_y(Alignment::Center);
+        let head = row![text("Plan for your approval").size(12).font(bold).color(th.warn), space::horizontal(), small(changes, th.warn), small(comments, accent)].spacing(10).align_y(Alignment::Center);
         let typed = !ai.input.trim().is_empty();
         // A comment being written is filed with the rest.
         let n = n + usize::from(p.comments.draft.as_ref().is_some_and(|d| !d.blank()));

@@ -182,6 +182,9 @@ pub struct Chat {
     /// The plans it handed over to approve (`ExitPlanMode`), by the step that carried them (or
     /// the request, if no step showed): rendered, with the user's comments.
     plans: HashMap<String, Plan>,
+    /// The keys of `plans`, in the order they came: a plan handed over again after it was sent
+    /// back is shown against the one before it.
+    plan_order: Vec<String>,
     /// What was answered (allowed, the answers): the tests' connection doesn't keep it.
     #[cfg(test)]
     answered: Vec<(bool, Vec<String>)>,
@@ -297,8 +300,24 @@ impl Chat {
     pub(super) fn reset_conversation(&mut self) {
         self.drop_session_state();
         self.plans.clear();
+        self.plan_order.clear();
         self.finished = None;
         self.note = None;
+    }
+
+    /// Keep `plan` under `key`, marked with what changed since the plan before it, when that
+    /// one was sent back (not approved or refused): each version is held against the last.
+    pub(super) fn put_plan(&mut self, key: String, mut plan: Plan) {
+        let before = self.plan_order.iter().rev().find(|k| **k != key);
+        // Approved in a conversation replayed: its step ended well.
+        let went_through = |k: &String| self.turns.iter().filter_map(|t| t.step.as_ref()).any(|s| s.id == *k && s.done.as_ref().is_some_and(|d| d.ok));
+        let before = before.filter(|k| !went_through(k)).and_then(|k| self.plans.get(k));
+        if let Some(old) = before.filter(|p| !matches!(p.outcome, Some(Outcome::Approved | Outcome::Declined))) {
+            plan.since(&old.text);
+        }
+        self.plan_order.retain(|k| *k != key);
+        self.plan_order.push(key.clone());
+        self.plans.insert(key, plan);
     }
 
     /// The key of the plan it asks to have approved, if that is what it asks.
@@ -2429,11 +2448,11 @@ impl App {
                 if let Some(text) = plan_of(&s.kind) {
                     // Asked about later, if at all (a replayed conversation): shown folded. A step
                     // sent again never replaces the plan, nor what the user did in it.
-                    ai.plans.entry(s.id.clone()).or_insert_with(|| {
+                    if !ai.plans.contains_key(&s.id) {
                         let mut plan = Plan::new(&text);
                         plan.open = false;
-                        plan
-                    });
+                        ai.put_plan(s.id.clone(), plan);
+                    }
                 }
                 // The agent reading a picture: it is shown under the step (read on the daemon's
                 // side, where the agent runs), keyed by the path the step names.
@@ -2494,7 +2513,7 @@ impl App {
                 if a.tool == PLAN_TOOL {
                     let key = plan_key(&a).clone();
                     if ai.plans.get(&key).is_none_or(|p| p.text != a.what || p.outcome.is_some()) {
-                        ai.plans.insert(key, Plan::new(&a.what));
+                        ai.put_plan(key, Plan::new(&a.what));
                     }
                 }
                 ai.ask = Some(a);
@@ -3929,6 +3948,31 @@ mod tests {
     /// What went to the daemon last, if it was an answer: allowed, and the answers.
     fn last_answer(a: &App) -> Option<(bool, Vec<String>)> {
         a.ai.answered.last().cloned()
+    }
+
+    #[test]
+    fn a_plan_sent_back_and_handed_in_again_shows_what_changed_since_the_last() {
+        let mut a = chatting();
+        say(&mut a, "plan it");
+        let ask_plan = |a: &mut App, n: u32, plan: &str| {
+            let id = format!("t{n}");
+            event(a, 7, step(&id, AiStepKind::Other { tool: PLAN_TOOL.into(), input: json!({ "plan": plan }).to_string() }));
+            event(a, 7, AiEvent::Ask(AiAsk { request: format!("r{n}"), step: Some(id), tool: PLAN_TOOL.into(), what: plan.into(), questions: vec![] }));
+        };
+        ask_plan(&mut a, 1, "# Cache\n\n1. Add a cache\n2. Use it");
+        assert_eq!(a.ai_state_json()["plan"]["changed"], json!([]), "the first version: nothing to hold it against");
+        say(&mut a, "cap its size");
+        ask_plan(&mut a, 2, "# Cache\n\n1. Add a cache with a size cap\n2. Use it");
+        assert_eq!(a.ai_state_json()["plan"]["changed"], json!([1]));
+        say(&mut a, "and test it");
+        // Against the last version only: the cap is not marked again.
+        ask_plan(&mut a, 3, "# Cache\n\n1. Add a cache with a size cap\n2. Use it\n3. Test it");
+        assert_eq!(a.ai_state_json()["plan"]["changed"], json!([3]));
+        key(&mut a, "enter");
+        assert_eq!(a.ai.plans["t3"].outcome, Some(Outcome::Approved));
+        // A plan after an approved one is a new plan, not a version of it.
+        ask_plan(&mut a, 4, "# Cache\n\n1. Something else");
+        assert_eq!(a.ai_state_json()["plan"]["changed"], json!([]));
     }
 
     #[test]

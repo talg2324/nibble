@@ -14,6 +14,7 @@ use iced::widget::{column, container, markdown, mouse_area, row, text};
 use iced::{Border, Color, Element, Length, Padding, Rectangle, Task, Vector};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// One row of the plan: drawn, picked and commented on by itself.
@@ -61,6 +62,11 @@ pub struct Plan {
     /// Drawn whole; otherwise just its title (a plan that has been answered).
     pub open: bool,
     pub outcome: Option<Outcome>,
+    /// Against the version before it (`since`): the rows new or changed in this one.
+    changed: Vec<bool>,
+    /// The rows of the version before that are gone: the start of each (on one line), under
+    /// the row of this one they were after (`None`: before the first).
+    removed: Vec<(Option<usize>, String)>,
 }
 
 /// What the plan's view publishes.
@@ -78,7 +84,76 @@ pub enum PlanMsg {
 impl Plan {
     pub fn new(text: &str) -> Self {
         let rows = split(text).into_iter().map(|p| Row { start_line: p.start_line, end_line: p.end_line, depth: p.depth, md: markdown::Content::parse(&p.source(text)) }).collect();
-        Plan { text: text.to_string(), rows, comments: Comments::default(), sel: None, home: None, back: None, open: true, outcome: None }
+        Plan { text: text.to_string(), rows, comments: Comments::default(), sel: None, home: None, back: None, open: true, outcome: None, changed: vec![], removed: vec![] }
+    }
+
+    /// Mark what changed since `old`, the version of it the user saw last: the rows new or
+    /// changed in this one, and where rows of that one were dropped. Rows are matched whole
+    /// (their Markdown, whitespace aside), in order, so a row moved elsewhere counts as changed.
+    pub fn since(&mut self, old: &str) {
+        // An item inserted renumbers the ones after it: their numbers are not what changed.
+        let key = |md: &str, p: &Part| {
+            let src = p.source(md);
+            let digits = src.len() - src.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let src = match src[digits..].strip_prefix(['.', ')']) {
+                Some(rest) if digits > 0 && p.depth > 0 => rest,
+                _ => &src,
+            };
+            src.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let a: Vec<String> = split(old).iter().map(|p| key(old, p)).collect();
+        let b: Vec<String> = split(&self.text).iter().map(|p| key(&self.text, p)).collect();
+        // Longest common subsequence, from the end: `lcs[i][j]` for `a[i..]` and `b[j..]`.
+        let (n, m) = (a.len(), b.len());
+        let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+            }
+        }
+        let (mut changed, mut removed) = (vec![true; m], vec![]);
+        let shown = |key: &str| key.chars().take(120).collect::<String>();
+        // Between two rows kept: the old rows dropped there, and the new ones put there. A row
+        // reworded is a change, not a removal: a dropped row that most of the words of a row
+        // put in its place are from is not told, nor one moved elsewhere.
+        let like = |x: &str, y: &str| {
+            let (x, y): (HashSet<&str>, HashSet<&str>) = (x.split(' ').collect(), y.split(' ').collect());
+            2 * x.intersection(&y).count() >= x.len().max(y.len())
+        };
+        let (mut gone, mut put): (Vec<(Option<usize>, usize)>, Vec<usize>) = (vec![], vec![]);
+        let (mut i, mut j) = (0, 0);
+        loop {
+            let kept = i < n && j < m && a[i] == b[j];
+            if kept || (i == n && j == m) {
+                removed.extend(gone.drain(..).filter(|&(_, o)| !b.contains(&a[o]) && !put.iter().any(|&k| like(&a[o], &b[k]))).map(|(at, o)| (at, shown(&a[o]))));
+                put.clear();
+            }
+            if i == n && j == m {
+                break;
+            }
+            if kept {
+                changed[j] = false;
+                (i, j) = (i + 1, j + 1);
+            } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+                put.push(j);
+                j += 1;
+            } else {
+                gone.push((j.checked_sub(1), i));
+                i += 1;
+            }
+        }
+        self.changed = changed;
+        self.removed = removed;
+    }
+
+    /// How many rows are new or changed since the version before (`since`).
+    pub fn changes(&self) -> usize {
+        self.changed.iter().filter(|c| **c).count()
+    }
+
+    /// Rows of the version before were dropped (`since`).
+    pub fn has_removed(&self) -> bool {
+        !self.removed.is_empty()
     }
 
     /// Its first heading, or its first line: what it is called.
@@ -275,6 +350,8 @@ impl Plan {
         v["outcome"] = json!(self.outcome.map(Outcome::word));
         v["rows"] = json!(self.rows.iter().map(|r| json!([r.start_line, r.end_line])).collect::<Vec<_>>());
         v["selected"] = json!(self.picked());
+        v["changed"] = json!(self.changed.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect::<Vec<_>>());
+        v["removed"] = json!(self.removed.iter().map(|(_, l)| l).collect::<Vec<_>>());
         v
     }
 }
@@ -379,6 +456,8 @@ pub struct Look {
     pub mono: iced::Font,
     /// Rows picked, or in the comment being written.
     pub lit: Color,
+    /// Rows changed since the version before, and the marks where rows were dropped.
+    pub changed: Color,
 }
 
 impl Look {
@@ -394,6 +473,7 @@ impl Look {
             markdown: markdown::Settings::with_text_size(size, style),
             mono,
             lit: Color { a: 0.35, ..th.selection },
+            changed: th.warn,
         }
     }
 }
@@ -407,20 +487,40 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
     let draft = plan.comments.draft.as_ref().filter(|_| live);
     let sel = plan.sel.filter(|_| live).map(|(a, b)| (a.min(b), a.max(b)));
     let mut col = column![];
+    // Where rows of the version before were dropped: a dim line for each, in their place.
+    let gone = |after: Option<usize>| {
+        let mut out = column![].spacing(1);
+        for (_, first) in plan.removed.iter().filter(|(a, _)| *a == after) {
+            let mark = container(text("−").size(c.size + 1.0).color(look.changed)).width(Length::Fixed(14.0));
+            let what = container(text(format!("removed: {first}")).size(c.size).color(Color { a: 0.8, ..look.changed }).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
+            out = out.push(row![mark, what].spacing(4));
+        }
+        container(out).padding(Padding { top: 2.0, ..Padding::ZERO })
+    };
+    if plan.removed.iter().any(|(a, _)| a.is_none()) {
+        col = col.push(gone(None));
+    }
     let mut last_item = false;
     for (i, r) in plan.rows.iter().enumerate() {
         let in_draft = draft.is_some_and(|d| d.start_line <= r.start_line && r.end_line <= d.end_line);
         let picked = sel.is_some_and(|(a, z)| (a..=z).contains(&i));
         let commented = plan.comments.covers(r.start_line);
-        // The gutter: a bar on the rows picked, a thinner one where comments are.
+        let changed = plan.changed.get(i).copied().unwrap_or(false);
+        // The gutter: a bar on the rows picked, a thinner one where comments are, a yellow one
+        // on rows changed since the version before.
         let (mark, color) = match () {
             _ if picked || in_draft => ("▌", c.accent),
             _ if commented => ("▏", Color { a: 0.7, ..c.accent }),
+            _ if changed => ("▌", look.changed),
             _ => ("", c.dim),
         };
         let gutter = container(text(mark).size(c.size + 3.0).color(color)).width(Length::Fixed(14.0));
         let body = container(markdown::view_with(r.md.items(), look.markdown, &viewer)).padding(Padding { left: r.depth.saturating_sub(1) as f32 * 22.0, ..Padding::ZERO }).width(Length::Fill);
-        let tint = (picked || in_draft).then_some(look.lit);
+        let tint = if picked || in_draft {
+            Some(look.lit)
+        } else {
+            changed.then_some(Color { a: 0.14, ..look.changed })
+        };
         // Items of one list sit close together; anything else gets room above it.
         let item = r.depth > 0;
         let above = if i == 0 { 0.0 } else if item && last_item { 1.0 } else { c.size * 0.6 };
@@ -442,6 +542,10 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
         }
         if let Some(d) = draft.filter(|d| d.end_line == r.end_line) {
             col = col.push(container(indent(comment::view::draft(d, c, on(PlanMsg::Save), on(PlanMsg::Cancel)))).id(DRAFT_ID));
+            last_item = false;
+        }
+        if plan.removed.iter().any(|(a, _)| *a == Some(i)) {
+            col = col.push(gone(Some(i)));
             last_item = false;
         }
     }
@@ -607,6 +711,35 @@ mod tests {
         assert_eq!(p.sel, Some((4, 4)));
         p.update(PlanMsg::Row(4));
         assert!(p.comments.draft.is_some());
+    }
+
+    #[test]
+    fn a_revised_plan_marks_what_changed_since_the_last_version() {
+        let mut p = Plan::new(PLAN);
+        p.since(PLAN);
+        assert_eq!((p.changes(), p.has_removed()), (0, false), "the same plan: nothing changed");
+        // Reworded one item, added one, dropped the code block, reflowed a paragraph.
+        let new = "# Cache the fetches\n\nWhy: it is slow.  Very\nslow.\n\n1. Add a cache\n   with no size cap\n   - keyed by URL\n2. Use it in `fetch()`\n3. Test it\n";
+        let mut p = Plan::new(new);
+        p.since(PLAN);
+        assert_eq!(p.json()["changed"], json!([2, 5]), "the reworded item and the new one; whitespace is not a change");
+        assert_eq!(p.removed, [(Some(5), "```rust let x = 1; ```".to_string())], "the dropped block, where it was");
+        // An item put in renumbers those after it: they are not changed.
+        let mut p = Plan::new("1. a\n2. new\n3. b\n");
+        p.since("1. a\n2. b\n");
+        assert_eq!(p.json()["changed"], json!([1]));
+        // Rows moved: whichever order is kept, the one that moved is marked.
+        let mut p = Plan::new("- b\n- a\n");
+        p.since("- a\n- b\n");
+        assert_eq!((p.changes(), p.removed.len()), (1, 0), "moved is changed, not removed");
+        // A row replaced by one about something else: changed, and the old one told as removed.
+        let mut p = Plan::new("x\n\nnew words here\n\nz\n");
+        p.since("x\n\nold text there\n\nz\n");
+        assert_eq!((p.changes(), p.removed.clone()), (1, vec![(Some(1), "old text there".to_string())]));
+        // A first row dropped goes before everything.
+        let mut p = Plan::new("b\n");
+        p.since("a\n\nb\n");
+        assert_eq!((p.changes(), p.removed.clone()), (0, vec![(None, "a".to_string())]));
     }
 
     #[test]
