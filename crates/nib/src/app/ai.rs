@@ -924,6 +924,8 @@ pub enum Msg {
     HistoryMail(bool),
     /// Select conversation `i` of the list.
     HistoryPick(usize),
+    /// "keep": the delete that was pressed once is called off.
+    HistoryKeep(usize),
     /// Reopen it as an agent, to read or continue.
     HistoryOpen(usize),
     /// Reopen it and walk the editor through its steps.
@@ -1503,6 +1505,13 @@ impl App {
                 return self.ai_history_show_mail(on);
             }
             Msg::HistoryPick(i) => {
+                self.focus = Focus::Ai;
+                // One click picks it, as the arrows do; the second of a double click is Enter.
+                if self.ai.history.click(i) {
+                    return self.ai_history_reopen(i, false);
+                }
+            }
+            Msg::HistoryKeep(i) => {
                 self.focus = Focus::Ai;
                 self.ai.history_pick(i);
             }
@@ -4175,6 +4184,21 @@ mod tests {
     }
     fn answer(a: &mut App, id: ReqId, r: Response) {
         let _ = a.on_server(ServerMsg::Response { id, result: Ok(r) });
+    }
+
+    #[test]
+    fn history_double_click_reopens_like_enter() {
+        let mut a = chatting();
+        let _ = a.update(Message::Control(Command::AgentHistory));
+        let req = pending(&a, |p| matches!(p, Pending::AiHistory)).unwrap();
+        answer(&mut a, req, Response::AiHistory(vec![past("h1", "Fix the sum"), past("h2", "Write tests")]));
+        // One click picks it, as the arrows do.
+        let _ = a.update(Message::Ai(Msg::HistoryPick(1)));
+        assert!(pending(&a, |p| matches!(p, Pending::AiHistoryLoad { .. })).is_none() && a.ai_history_front());
+        assert_eq!(a.ai_state_json()["history"]["selected"], 1);
+        // The second click on it is Enter: it is reopened.
+        let _ = a.update(Message::Ai(Msg::HistoryPick(1)));
+        assert!(pending(&a, |p| matches!(p, Pending::AiHistoryLoad { replay: false })).is_some());
     }
 
     #[test]

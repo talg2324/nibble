@@ -1,5 +1,6 @@
 mod ai;
 mod blame;
+mod clicks;
 mod code;
 mod comment;
 mod compile;

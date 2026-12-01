@@ -43,6 +43,7 @@ pub(super) struct Panel {
     return_to: Option<Focus>,
     /// Apps whose servers are shown under them.
     expanded: BTreeSet<String>,
+    clicks: super::clicks::Clicks<usize>,
     /// Remove was pressed once on this app: once more removes it.
     removing: Option<String>,
     /// Open on an app that waits for approval: its commands are shown; Run approves them.
@@ -237,7 +238,14 @@ impl App {
             Msg::Click(i) => {
                 self.apps_focus();
                 self.apps.sel = i;
-                if let Some(Row::App(j)) = self.apps_rows().get(i).copied() {
+                let row = self.apps_rows().get(i).copied();
+                // The second click of a double click is Enter on the row (the first folded it).
+                // Not while commands wait for approval: there Enter runs them.
+                let plain = row != Some(Row::Address) && self.apps.approving.is_none() && self.apps.form.is_none();
+                if plain && self.apps.clicks.press(i) {
+                    return self.apps_key(KeyChord::new(Key::Enter), None);
+                }
+                if let Some(Row::App(j)) = row {
                     if let Some(name) = self.serve.list.get(j).map(|a| a.name.clone()) {
                         if !self.apps.expanded.remove(&name) {
                             self.apps.expanded.insert(name);
@@ -884,6 +892,18 @@ mod tests {
         let _ = a.exec(Command::ToggleApps);
         let _ = a.exec(Command::ToggleSsh);
         assert!(!a.apps.open && a.ssh.open);
+    }
+
+    #[test]
+    fn a_double_click_on_a_row_is_enter() {
+        let mut a = app();
+        let _ = a.exec(Command::ToggleApps);
+        let add = a.apps_rows().iter().position(|r| *r == Row::Add).unwrap();
+        // One click picks the row, as the arrows do; the second is Enter on it.
+        let _ = a.update(Message::Apps(Msg::Click(add)));
+        assert!(a.apps.form.is_none() && a.apps.sel == add);
+        let _ = a.update(Message::Apps(Msg::Click(add)));
+        assert!(a.apps.form.is_some(), "Enter on \"add\" opens the form");
     }
 
     #[test]

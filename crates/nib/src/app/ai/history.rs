@@ -37,6 +37,8 @@ pub(super) struct History {
     sel: usize,
     /// The conversation whose delete was pressed once: the next press deletes it.
     confirm: Option<String>,
+    /// The last click on a conversation, by its id (the list may change between two clicks).
+    clicks: crate::app::clicks::Clicks<String>,
     /// The list was asked for and hasn't come.
     loading: bool,
     /// It shows the mailbox's messages, not the conversations.
@@ -50,6 +52,14 @@ impl History {
             self.sel = i;
             self.confirm = None;
         }
+    }
+
+    /// A click on a conversation picks it, as the arrows do. True: it is the second click of a
+    /// double click, which is Enter (reopen it).
+    pub(super) fn click(&mut self, i: usize) -> bool {
+        let Some(id) = self.items.get(i).map(|p| p.id.clone()) else { return false };
+        self.pick(i);
+        self.clicks.press(id)
     }
 }
 
@@ -441,7 +451,7 @@ impl App {
                 body = body.push(text(format!("… {hit}")).size(11).font(mono).color(th.warn).wrapping(none));
             }
             let delete: Element<'_, Message> = if h.confirm.as_deref() == Some(p.id.as_str()) {
-                row![key("delete for good".into(), BAD, Msg::HistoryDelete(i)), key("keep".into(), dim, Msg::HistoryPick(i))].spacing(6).into()
+                row![key("delete for good".into(), BAD, Msg::HistoryDelete(i)), key("keep".into(), dim, Msg::HistoryKeep(i))].spacing(6).into()
             } else {
                 key("delete".into(), dim, Msg::HistoryDelete(i)).into()
             };

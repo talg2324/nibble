@@ -22,14 +22,11 @@ use nib_editor::Command;
 use nib_proto::{FsOp, GitChange, GitInfo, GitOp, Place, Request, Response, RpcError, TreeEntry, TreeSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 const WIDTH: f32 = 320.0;
 /// Height of one row.
 const ROW: f32 = 22.0;
 const INDENT: f32 = 12.0;
-/// Two clicks on a row within this are a double click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Window height that is not tree rows (tab bar, header, lenses, the bars at the bottom, control
 /// strip). An estimate on the generous side: it only decides when the cursor is scrolled to.
 const CHROME: f32 = 200.0;
@@ -196,7 +193,7 @@ pub struct Tree {
     /// Paths waiting for "delete? y/n".
     ask: Option<Vec<String>>,
     menu: Option<Menu>,
-    last_click: Option<(String, Instant)>,
+    clicks: super::clicks::Clicks<String>,
     /// Put the cursor here once it shows up (just created or renamed).
     reveal: Option<String>,
     /// Which directory this tree shows.
@@ -1135,14 +1132,13 @@ impl App {
                     t.anchor = at;
                 } else {
                     // One click is the arrow keys; the second is Enter.
-                    let double = t.last_click.take().is_some_and(|(p, when)| p == path && when.elapsed() < DOUBLE_CLICK);
+                    let double = t.clicks.press(path);
                     t.selected.clear();
                     t.cur = at;
                     t.anchor = at;
                     if double {
                         return self.tree_open(false);
                     }
-                    t.last_click = Some((path, Instant::now()));
                 }
             }
             Msg::Twisty(path) => {
