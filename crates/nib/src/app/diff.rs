@@ -196,6 +196,8 @@ pub struct View {
     folds: [Option<bool>; 2],
     /// The plan pane is put away (`P`).
     plan_hidden: bool,
+    /// The paths of `files`: a plan's diagram nodes naming one of them can be clicked.
+    paths: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +636,13 @@ impl App {
         if self.diff.writing.is_some() {
             return Task::none();
         }
+        // A diagram's node: to its file in the changes.
+        if let PlanMsg::Node(path, symbol) = &m {
+            if self.diff.goto(path, symbol.as_deref()) {
+                self.focus = Focus::Main;
+            }
+            return Task::none();
+        }
         let Some(p) = &mut self.diff.plan else { return Task::none() };
         match m {
             PlanMsg::Save => return self.diff_plan_save(),
@@ -660,6 +669,7 @@ impl App {
                 return self.diff_review_edit(ReviewOp::Remove { comment });
             }
             PlanMsg::Fold => {}
+            PlanMsg::Node(..) => {}
         }
         Task::none()
     }
@@ -1261,12 +1271,12 @@ impl App {
         // The plan beside the work, like a pull request's description.
         let plan_pane = || -> Option<Element<'_, Message>> {
             let p = ui.plan.as_ref().filter(|_| !ui.plan_hidden)?;
-            let look = plan::Look::of(th, self.face.font, self.face.size.min(14.0));
+            let look = plan::Look::of(th, self.face.font, self.face.size.min(14.0), self.ai.zoom_delay());
             // An agent's plan is commented on like its changes; the comments are the review's.
             let live = agent_of(ui.scope).is_some();
             let pane = column![
                 container(text("PLAN").size(10).color(dim)).padding(Padding { left: 14.0, top: 8.0, bottom: 2.0, right: 0.0 }),
-                scrollable(container(plan::view(&p.plan, &look, live, |m| Message::Diff(Msg::Plan(m)))).padding(Padding { left: 14.0, right: 16.0, top: 6.0, bottom: 12.0 }))
+                scrollable(container(plan::view(&p.plan, &look, live, |m| Message::Diff(Msg::Plan(m)), Some((&ui.paths, |path, symbol| Message::Diff(Msg::Plan(PlanMsg::Node(path, symbol))))))).padding(Padding { left: 14.0, right: 16.0, top: 6.0, bottom: 12.0 }))
                     .id(WidgetId::from(PLAN_ID))
                     .style(crate::theme::scrollbar)
                     .height(Length::Fill),
@@ -1432,6 +1442,24 @@ impl View {
         // Only lines of code, of one file.
         let file = from.and_then(|m| self.rows.get(m)).and_then(Row::file);
         self.mark = from.filter(|_| matches!(self.rows.get(self.cursor), Some(Row::Line { file: f, .. }) if Some(*f) == file));
+    }
+
+    /// To file `path` (unfolded), at the first line of its diff that has `symbol`'s last part
+    /// as a word (else its header), near the top of the view. False: it has no changes.
+    fn goto(&mut self, path: &str, symbol: Option<&str>) -> bool {
+        let Some(i) = self.files.iter().position(|f| f.path == path) else { return false };
+        if self.closed.remove(path) {
+            self.rebuild();
+        }
+        let word = symbol.and_then(|s| s.rsplit("::").next()).map(str::trim).filter(|w| !w.is_empty());
+        let text = |hunk: usize, line: usize| self.files[i].hunks.get(hunk).and_then(|h| h.lines.get(line)).map_or("", |l| l.text.as_str());
+        let line = word.and_then(|w| self.rows.iter().position(|r| matches!(r, Row::Line { file, hunk, line, .. } if *file == i && has_word(text(*hunk, *line), w))));
+        let head = self.rows.iter().position(|r| matches!(r, Row::File { file, .. } if *file == i));
+        let Some(at) = line.or(head) else { return false };
+        self.mark = None;
+        self.cursor = at;
+        self.top = at.saturating_sub(3).min(self.max_top());
+        true
     }
 
     fn jump(&mut self, back: bool, want: impl Fn(&Row) -> bool) {
@@ -1726,6 +1754,9 @@ impl View {
             let now = self.painted_at;
             self.painted.retain(|_, (used, _)| *used + PAINT_KEPT >= now);
         }
+        if self.paths.len() != files.len() || files.iter().any(|f| !self.paths.contains(&f.path)) {
+            self.paths = files.iter().map(|f| f.path.clone()).collect();
+        }
         self.files = files;
         self.review.comments = comments;
         if self.mark.is_some_and(|m| !matches!(self.rows.get(m), Some(Row::Line { .. }))) {
@@ -1788,6 +1819,12 @@ fn paint_file(f: &DiffFile) -> Vec<Vec<Paint>> {
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// Whether `word` is in `text` as a whole word (not inside a longer name).
+fn has_word(text: &str, word: &str) -> bool {
+    let name = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(i, w)| !text[..i].chars().next_back().is_some_and(name) && !text[i + w.len()..].chars().next().is_some_and(name))
 }
 
 #[cfg(test)]
@@ -1914,6 +1951,30 @@ mod tests {
         // Another scope: the plan goes with the agent.
         key(&mut a, "1");
         assert!(a.diff.scope == DiffScope::Head && a.diff.plan.is_none());
+    }
+
+    #[test]
+    fn a_node_of_the_plans_diagram_goes_to_its_file_and_symbol() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        answer(&mut a, two_files(), 1);
+        assert!(a.diff.paths.contains("a.rs") && a.diff.paths.contains("src/b.rs"));
+        key(&mut a, "]");
+        key(&mut a, "left");
+        // Folded, and the cursor elsewhere: the node opens it, at the line with the symbol.
+        let go = |a: &mut App, path: &str, symbol: Option<&str>| {
+            let _ = a.update(Message::Diff(Msg::Plan(PlanMsg::Node(path.into(), symbol.map(str::to_string)))));
+        };
+        a.diff.cursor = 0;
+        go(&mut a, "src/b.rs", Some("Pool::new"));
+        assert_eq!(a.diff.rows[a.diff.cursor], Row::Line { file: 1, hunk: 0, line: 0, old: None, new: Some(10) });
+        go(&mut a, "a.rs", Some("tw"));
+        assert_eq!(a.diff.rows[a.diff.cursor], Row::File { file: 0, open: true }, "not as a word: the file's header");
+        go(&mut a, "a.rs", Some("two"));
+        assert!(matches!(a.diff.rows[a.diff.cursor], Row::Line { file: 0, hunk: 0, line: 1, .. }));
+        let at = a.diff.cursor;
+        go(&mut a, "c.rs", None);
+        assert_eq!(a.diff.cursor, at, "a file with no changes: nothing");
     }
 
     #[test]

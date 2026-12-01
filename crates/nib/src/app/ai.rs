@@ -822,6 +822,12 @@ impl Panel {
         p
     }
 
+    /// `[ai] image_zoom_delay`: how long the mouse rests on a picture or a diagram before it
+    /// is shown bigger (the chat, plans, the Markdown preview).
+    pub(super) fn zoom_delay(&self) -> std::time::Duration {
+        self.image_zoom_delay
+    }
+
     fn last_prompt_opt(&self) -> Option<String> {
         Some(self.last_prompt.clone()).filter(|p| !p.is_empty())
     }

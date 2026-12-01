@@ -502,6 +502,8 @@ struct Viewer<'a> {
     math: &'a math::Formulas,
     /// The text's color, for formulas.
     color: iced::Color,
+    /// How long the mouse rests on a picture or a diagram before it is shown bigger.
+    peek: std::time::Duration,
 }
 
 impl<'a> Viewer<'a> {
@@ -624,11 +626,15 @@ impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
     ) -> Element<'a, Message> {
         if let Some(f) = math::get(Some(self.math), url) {
             let pad = settings.spacing.0 / 2.0;
-            return self.clickable(block_key(url), container(math::display(f, settings.text_size.0, self.color)).padding([pad, 0.0]).into());
+            let el = match f.diagram {
+                true => container(super::peek::peek(math::linked(f, settings.text_size.0, Vec::new(), self.color), &PreviewImage::Svg(f.svg.clone()), self.peek)).center_x(Length::Fill),
+                false => container(math::display(f, settings.text_size.0, self.color)),
+            };
+            return self.clickable(block_key(url), el.padding([pad, 0.0]).into());
         }
         let el = match self.images.get(url) {
             // Intrinsic size (an SVG's width/height attributes), shrunk to fit the pane.
-            Some(Some(img)) => img.view_at(title.strip_prefix(WIDTH_TITLE).and_then(|w| w.parse::<f32>().ok()).map(|w| w * self.zoom)),
+            Some(Some(img)) => super::peek::peek(img.view_at(title.strip_prefix(WIDTH_TITLE).and_then(|w| w.parse::<f32>().ok()).map(|w| w * self.zoom)), img, self.peek),
             _ => {
                 container(iced::widget::rich_text(alt.spans(settings.style)).on_link_click(Self::on_link_click))
                     .padding(settings.spacing.0)
@@ -1286,6 +1292,7 @@ impl App {
                     targets: &p.map.targets,
                     math: &p.math,
                     color: th.foreground,
+                    peek: self.ai.zoom_delay(),
                 };
                 let items = p.content.items();
                 let fit = Fit {

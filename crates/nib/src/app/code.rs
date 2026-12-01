@@ -653,7 +653,7 @@ impl App {
         style.inline_code_font = self.face.font;
         style.code_block_font = self.face.font;
         let settings = markdown::Settings::with_text_size(self.face.size.min(14.0), style);
-        let viewer = MarkdownViewer { font: self.face.font, size: self.face.size, color: th.foreground, math: None, images: None, blocks: None };
+        let viewer = MarkdownViewer { font: self.face.font, size: self.face.size, color: th.foreground, math: None, images: None, blocks: None, zoom: None, links: None };
         let body = markdown::view_with(s.content.items(), settings, &viewer);
         let (panel, border, fg) = (th.panel, th.divider, th.foreground);
 
@@ -772,6 +772,20 @@ pub(super) struct MarkdownViewer<'m> {
     pub images: Option<(&'m HashMap<String, Option<PreviewImage>>, Duration, super::ai::CopyLook)>,
     /// The chat's text, selectable with the mouse (see `ai::select`); `None`: plain text.
     pub blocks: Option<super::ai::select::Blocks<'m>>,
+    /// How long the mouse rests on a diagram before it is shown bigger; `None`: never.
+    pub zoom: Option<Duration>,
+    /// A diagram's code nodes that can be clicked (`math::linked`): those whose path is in the
+    /// set (the files with changes), what a click sends (the path and symbol), and the colour
+    /// of the frame on the one the mouse is on.
+    pub links: Option<Links<'m>>,
+}
+
+/// Which code nodes of a diagram can be clicked, and what a click sends (`MarkdownViewer`).
+#[derive(Clone, Copy)]
+pub(super) struct Links<'m> {
+    pub paths: &'m HashSet<String>,
+    pub on: fn(String, Option<String>) -> Message,
+    pub accent: Color,
 }
 
 /// The tallest a picture in a reply is drawn; a click shows it whole.
@@ -835,6 +849,17 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer<'a> {
     ) -> Element<'a, Message> {
         let picture = self.images.and_then(|(m, delay, look)| Some((m.get(url.as_str())?.as_ref()?, delay, look)));
         match (math::get(self.math, url), picture) {
+            (Some(f), _) if f.diagram => {
+                let (links, accent) = match self.links {
+                    Some(l) => (f.nodes.iter().map(|n| l.paths.contains(&n.path).then(|| (l.on)(n.path.clone(), n.symbol.clone()))).collect(), l.accent),
+                    None => (Vec::new(), self.color),
+                };
+                let mut d = math::linked(f, settings.text_size.0, links, accent);
+                if let Some(delay) = self.zoom {
+                    d = super::peek::peek(d, &PreviewImage::Svg(f.svg.clone()), delay);
+                }
+                container(d).center_x(Length::Fill).padding([settings.spacing.0 / 2.0, 0.0]).into()
+            }
             (Some(f), _) => container(math::display(f, settings.text_size.0, self.color)).padding([settings.spacing.0 / 2.0, 0.0]).into(),
             (None, Some((img, delay, look))) => {
                 let pic = container(super::peek::peek(img.view(), img, delay)).max_height(REPLY_IMAGE_MAX_H);

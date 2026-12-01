@@ -58,6 +58,42 @@ pub fn set_plan(mailbox: &Path, agent: &str, text: &str) -> std::io::Result<()> 
     crate::fs_ops::write_whole(&plan_file(mailbox, agent), text)
 }
 
+/// The files with changes on the branch of `rec`, relative to the project's folder in it: from
+/// where it left its base to its work tree, committed or not, new files included.
+fn changed_files(rec: &Record) -> Result<Vec<String>, String> {
+    let from = git(&rec.dir, &["merge-base", &rec.base, "HEAD"]).unwrap_or_else(|_| rec.base.clone());
+    let tracked = git(&rec.dir, &["diff", "--name-only", "--relative", "--no-renames", &from])?;
+    let new = git(&rec.dir, &["ls-files", "--others", "--exclude-standard"])?;
+    let mut files: Vec<String> = tracked.lines().chain(new.lines()).map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Whether `nib-mail done` should hold back an agent whose plan's diagrams disagree with its
+/// branch (`plancheck::drift`): the first time with a given drift it is told (the answer); the
+/// same drift again goes through, as the agent's word that the map is right as it is.
+pub fn drift_refusal(mailbox: &Path, agent: &str) -> Option<String> {
+    let rec = record(mailbox, agent)?;
+    let text = plan(mailbox, agent)?;
+    let drift = crate::plancheck::drift(&text, &changed_files(&rec).ok()?);
+    let seen = kept_dir(mailbox, agent).join(format!("{agent}.drift"));
+    if drift.is_empty() {
+        let _ = fs::remove_file(&seen);
+        return None;
+    }
+    let said = drift.join("\n");
+    if fs::read_to_string(&seen).is_ok_and(|s| s == said) {
+        let _ = fs::remove_file(&seen);
+        return None;
+    }
+    let _ = fs::create_dir_all(kept_dir(mailbox, agent));
+    let _ = fs::write(&seen, &said);
+    Some(format!(
+        "nib-mail done: not sent yet. Your plan's map and your branch disagree:\n{said}\nRecord the plan again with what you did (nib-work plan), then run nib-mail done again; or, if the map is right as it is, run nib-mail done again to hand it over as it is."
+    ))
+}
+
 /// What is kept for an agent: its branch record, its plan, the review of its work.
 const KEPT: [&str; 3] = ["json", "plan.md", "review.json"];
 
@@ -761,6 +797,17 @@ mod tests {
         fs::write(rec.dir.join("a.txt"), "one\nmore\n").unwrap();
         git(&rec.tree, &["commit", "-q", "-am", "wip"]).unwrap();
         fs::write(rec.dir.join("new.txt"), "n\n").unwrap();
+        // Done with a map that disagrees: told once; the same again goes through. A list plan
+        // (no map), or a map that agrees, is never held back.
+        assert_eq!(changed_files(&rec).unwrap(), ["a.txt", "new.txt"]);
+        assert_eq!(drift_refusal(&mailbox, "claude-1"), None);
+        set_plan(&mailbox, "claude-1", "# Plan\n\n```mermaid\nflowchart LR\n  A[\"a.txt\"]:::changed\n  B[\"b.txt\"]:::changed\n```\n").unwrap();
+        let why = drift_refusal(&mailbox, "claude-1").unwrap();
+        assert!(why.contains("`b.txt` is :::changed on the map") && why.contains("`new.txt` changed, but is on no node"), "{why}");
+        assert_eq!(drift_refusal(&mailbox, "claude-1"), None, "the same drift again: handed over");
+        set_plan(&mailbox, "claude-1", "# Plan\n\n```mermaid\nflowchart LR\n  A[\"a.txt\"]:::changed\n  N[\"new.txt\"]:::new\n```\n").unwrap();
+        assert_eq!(drift_refusal(&mailbox, "claude-1"), None);
+        set_plan(&mailbox, "claude-1", "# Plan\n1. do it\n").unwrap();
         // Something staged in the project: refused, and nothing changed.
         fs::write(repo.join("app/b.txt"), "two!\n").unwrap();
         git(&repo, &["add", "-A"]).unwrap();

@@ -1,5 +1,6 @@
-//! A picture in the AI chat that the mouse rests on (`[ai] image_zoom_delay`, a second by
-//! default) is shown bigger, over everything:
+//! A picture or a diagram that the mouse rests on (`[ai] image_zoom_delay`, a second by
+//! default: the chat, plans, the Markdown preview) is shown bigger, over everything (not while
+//! the mouse is on something to click in it, like a diagram's node):
 //! four times its size in the chat each way (less if the window is too small, same shape). Any
 //! move of the mouse puts it away. Its state lives in the widget tree, so the app holds nothing
 //! for it, and the bigger picture is only drawn (from the chat's own handle) while it is up.
@@ -103,7 +104,9 @@ impl<'a, Message> Widget<Message, Theme, iced::Renderer> for Peek<'a, Message> {
                     if !over {
                         *state = State::Idle;
                     } else if now.duration_since(since) >= self.delay {
-                        *state = State::Open;
+                        // Never over something to click (a diagram's node): that is the click's.
+                        let pointer = self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer) == mouse::Interaction::Pointer;
+                        *state = if pointer { State::Idle } else { State::Open };
                         shell.invalidate_layout();
                         shell.request_redraw();
                     } else {

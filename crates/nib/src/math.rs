@@ -16,7 +16,7 @@ use iced::widget::markdown::Uri;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget};
 use iced::advanced::renderer;
-use iced::widget::{container, rich_text, row, scrollable, svg, text};
+use iced::widget::{container, rich_text, row, svg, text};
 use iced::{mouse, Color, Element, Length, Padding, Rectangle, Size};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
@@ -55,6 +55,17 @@ pub struct Formula {
     /// A Mermaid diagram: drawn in its own colours, its em the diagram's font size (not tinted
     /// with the text colour, not scaled up like math).
     pub diagram: bool,
+    /// A diagram's code nodes (plain boxes): what each names, and where it is.
+    pub nodes: Vec<Node>,
+}
+
+/// A code node of a diagram: a plain box labelled `path` or `path::symbol` (as plans draw them,
+/// see the nib-work skill), and its box in em from the picture's top left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    pub path: String,
+    pub symbol: Option<String>,
+    pub rect: Rectangle,
 }
 
 /// The formulas a piece of Markdown refers to, by link / image URL.
@@ -374,6 +385,7 @@ fn render(tex: &str, display: bool) -> Option<Formula> {
         ascent: (list.height + pad) as f32,
         descent: (list.depth + pad) as f32,
         diagram: false,
+        nodes: Vec::new(),
     })
 }
 
@@ -387,14 +399,150 @@ const DIAGRAM_EM: f32 = 14.0;
 /// usvg, which aborts nib).
 /// Fonts every OS has (the renderer's `sans-serif` is Arial, missing on most Linux systems).
 fn diagram(code: &str) -> Option<Formula> {
-    let (svg, width, height) = diagram_svg(code)?;
+    let (svg, width, height) = diagram_svg(&themed(code))?;
+    let nodes = code_nodes(code, &svg);
     Some(Formula {
         svg: svg::Handle::from_memory(svg.into_bytes()),
         width: width / DIAGRAM_EM,
         ascent: height / DIAGRAM_EM,
         descent: 0.0,
         diagram: true,
+        nodes,
     })
+}
+
+/// nib's classes for change maps (the nib-work skill), for the white diagrams are drawn on:
+/// what a change does to a node, a thing outside the project, a loop.
+const CLASSES: [(&str, &str); 6] = [
+    ("new", "fill:#e3f4e6,stroke:#2f8a46,color:#173d20"),
+    ("changed", "fill:#fff3d1,stroke:#b8860b,color:#3d2c00"),
+    ("removed", "fill:#fde8e8,stroke:#c0392b,stroke-dasharray:5 3,color:#5c1611"),
+    ("context", "fill:#f3f3f4,stroke:#a3a3ab,color:#4f4f57"),
+    ("ext", "fill:#ffffff,stroke:#a3a3ab,stroke-dasharray:4 3,color:#4f4f57"),
+    ("loop", "fill:none,stroke:#77777f,stroke-dasharray:6 4"),
+];
+
+/// A flowchart with nib's classes added (those its author did not define) and `↻ ` before the
+/// title of each subgraph of class `loop`. Anything else as it is.
+fn themed(code: &str) -> String {
+    let lines: Vec<&str> = code.lines().collect();
+    let first = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with("%%")).unwrap_or_default();
+    if !matches!(first.split_whitespace().next(), Some("flowchart" | "graph")) {
+        return code.to_string();
+    }
+    let defined = |name: &str| lines.iter().any(|l| l.trim().strip_prefix("classDef ").is_some_and(|r| r.split_whitespace().next() == Some(name)));
+    // `class A,B loop`: the loops.
+    let loops: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.trim().strip_prefix("class ")?.split_whitespace();
+            let (ids, class) = (w.next()?, w.next()?);
+            (class == "loop" && !defined("loop")).then(|| ids.split(',').map(str::trim))
+        })
+        .flatten()
+        .collect();
+    let mut out = String::with_capacity(code.len() + 512);
+    for l in &lines {
+        out.push_str(&loop_title(l, &loops).unwrap_or_else(|| l.to_string()));
+        out.push('\n');
+    }
+    for (name, style) in CLASSES {
+        if !defined(name) {
+            out.push_str(&format!("classDef {name} {style}\n"));
+        }
+    }
+    out
+}
+
+/// `subgraph ID[title]` (or `["title"]`, or no title) with `↻ ` before the title, if `ID` is one
+/// of `loops`.
+fn loop_title(line: &str, loops: &[&str]) -> Option<String> {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let rest = line.trim().strip_prefix("subgraph ")?.trim_start();
+    let end = rest.find(|c: char| c == '[' || c.is_whitespace()).unwrap_or(rest.len());
+    let (id, after) = rest.split_at(end);
+    if !loops.contains(&id) {
+        return None;
+    }
+    let after = after.trim_start();
+    Some(match after.strip_prefix('[') {
+        Some(t) => match t.strip_prefix('"') {
+            Some(q) => format!("{indent}subgraph {id}[\"↻ {q}"),
+            None => format!("{indent}subgraph {id}[↻ {t}"),
+        },
+        None if after.is_empty() => format!("{indent}subgraph {id}[\"↻ {id}\"]"),
+        None => return None,
+    })
+}
+
+/// The plain-box nodes of flowchart `code`, with their boxes in `svg` (merman's: each node a
+/// group with `data-id` around its centre, a box a `<rect>` in it).
+fn code_nodes(code: &str, svg: &str) -> Vec<Node> {
+    use merman::model::semantic::SemanticDiagramModel;
+    let Ok(parsed) = merman::SemanticParser::new().parse_diagram_sync(code) else { return Vec::new() };
+    let SemanticDiagramModel::Flowchart(f) = parsed.model else { return Vec::new() };
+    let labels: HashMap<&str, &str> = f
+        .nodes
+        .iter()
+        .filter(|n| n.shape.as_deref() == Some("square"))
+        .filter_map(|n| Some((n.id.as_str(), n.label.as_deref()?.trim().trim_matches('"').trim())))
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+    let root = svg.find('>').unwrap_or(0);
+    let view: Vec<f32> = attr(&svg[..root], "viewBox").unwrap_or_default().split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let (ox, oy) = (view.first().copied().unwrap_or(0.0), view.get(1).copied().unwrap_or(0.0));
+    node_boxes(svg)
+        .into_iter()
+        .filter_map(|(id, r)| {
+            let label = labels.get(id.as_str())?;
+            let (path, symbol) = match label.split_once("::") {
+                Some((p, s)) => (p.trim(), Some(s.trim().to_string()).filter(|s| !s.is_empty())),
+                None => (*label, None),
+            };
+            let rect = Rectangle { x: (r.x - ox) / DIAGRAM_EM, y: (r.y - oy) / DIAGRAM_EM, width: r.width / DIAGRAM_EM, height: r.height / DIAGRAM_EM };
+            Some(Node { path: path.to_string(), symbol, rect })
+        })
+        .collect()
+}
+
+/// Each node group's `data-id` and its first `<rect>`, in the SVG's own units: the groups'
+/// `translate`s added up.
+fn node_boxes(svg: &str) -> Vec<(String, Rectangle)> {
+    let translate = |tag: &str| -> (f32, f32) {
+        let Some(t) = attr(tag, "transform").and_then(|t| t.trim().strip_prefix("translate(")) else { return (0.0, 0.0) };
+        let n: Vec<f32> = t.trim_end_matches(')').split([',', ' ']).filter_map(|v| v.trim().parse().ok()).collect();
+        (n.first().copied().unwrap_or(0.0), n.get(1).copied().unwrap_or(0.0))
+    };
+    // Per open group: where it puts its children, and the node it is (until its box is found).
+    let mut stack: Vec<(f32, f32, Option<String>)> = Vec::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(at) = svg[i..].find('<') {
+        let start = i + at;
+        let Some(len) = svg[start..].find('>') else { break };
+        let tag = &svg[start..=start + len];
+        i = start + len + 1;
+        if tag.starts_with("</g") {
+            stack.pop();
+        } else if tag.starts_with("<g ") || tag == "<g>" {
+            if tag.ends_with("/>") {
+                continue;
+            }
+            let (x0, y0) = stack.last().map_or((0.0, 0.0), |g| (g.0, g.1));
+            let (dx, dy) = translate(tag);
+            let node = (attr(tag, "data-et") == Some("node")).then(|| attr(tag, "data-id").map(str::to_string)).flatten();
+            stack.push((x0 + dx, y0 + dy, node));
+        } else if tag.starts_with("<rect ") {
+            let Some(g) = stack.last_mut() else { continue };
+            let Some(id) = g.2.take() else { continue };
+            let num = |n: &str| attr(tag, n).and_then(|v| v.parse::<f32>().ok());
+            if let (Some(w), Some(h)) = (num("width"), num("height")) {
+                let (x, y) = (num("x").unwrap_or(0.0), num("y").unwrap_or(0.0));
+                out.push((id, Rectangle { x: g.0 + x, y: g.1 + y, width: w, height: h }));
+            }
+        }
+    }
+    out
 }
 
 /// The diagram's SVG and its size in px.
@@ -480,15 +628,156 @@ fn picture<'a, M: 'a>(f: &Formula, em: f32, color: Color) -> Element<'a, M> {
     Element::new(Picture { svg: f.svg.clone(), color: (!f.diagram).then_some(color), size })
 }
 
-/// A display formula, centred and shrunk to fit if it's wider than the pane; or a diagram, centred
-/// at the text's size and scrolled sideways if it's wider (shrunk, a large one's labels can't be
-/// read).
-pub fn display<'a, M: 'a>(f: &Formula, size: f32, color: Color) -> Element<'a, M> {
+/// A display formula, or a diagram at the text's size: centred, and shrunk to fit if it's wider
+/// than the pane.
+pub fn display<'a, M: Clone + 'a>(f: &Formula, size: f32, color: Color) -> Element<'a, M> {
     if f.diagram {
-        let wide = scrollable(picture::<M>(f, size, color)).direction(scrollable::Direction::Horizontal(Default::default()));
-        return container(wide).center_x(Length::Fill).into();
+        return container(linked(f, size, Vec::new(), color)).center_x(Length::Fill).into();
     }
     container(picture(f, size * SCALE, color)).center_x(Length::Fill).into()
+}
+
+/// A diagram at the text's size, shrunk to fit (not centred: `display` centres it), whose code
+/// nodes with a message in `links` (one per `f.nodes`, in order) can be clicked: the pointer, a
+/// frame in `accent` and "Click to review" while the mouse is on one, the message when it is
+/// clicked.
+pub fn linked<'a, M: Clone + 'a>(f: &Formula, size: f32, links: Vec<Option<M>>, accent: Color) -> Element<'a, M> {
+    let natural = Size::new(f.width * size, f.ascent * size);
+    let targets = f.nodes.iter().zip(links).filter_map(|(n, m)| Some((n.rect, m?))).collect();
+    Element::new(Diagram { svg: f.svg.clone(), natural, em: size, targets, accent })
+}
+
+/// A diagram drawn to fit, with nodes that can be clicked (`linked`).
+struct Diagram<M> {
+    svg: svg::Handle,
+    /// Its size at the text's size, in px; it is never drawn bigger.
+    natural: Size,
+    /// px per em at its natural size.
+    em: f32,
+    /// The nodes that can be clicked: their boxes in em, and what a click sends.
+    targets: Vec<(Rectangle, M)>,
+    accent: Color,
+}
+
+/// The node the mouse is on, by its index in `targets`.
+#[derive(Default)]
+struct Hover(Option<usize>);
+
+impl<M> Diagram<M> {
+    /// The target under `p` (in window coordinates) in a diagram drawn at `b`.
+    fn at(&self, b: Rectangle, p: iced::Point) -> Option<usize> {
+        self.targets.iter().position(|(r, _)| self.place(b, *r).contains(p))
+    }
+
+    /// Where box `r` (em) is drawn in a diagram drawn at `b`.
+    fn place(&self, b: Rectangle, r: Rectangle) -> Rectangle {
+        let k = self.em * b.width / self.natural.width.max(1.0);
+        Rectangle { x: b.x + r.x * k, y: b.y + r.y * k, width: r.width * k, height: r.height * k }
+    }
+}
+
+/// Shown on a node that can be clicked.
+const CLICK_TIP: &str = "Click to review";
+
+impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for Diagram<M> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<Hover>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(Hover::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    /// Its natural size, shrunk (same shape) to the room there is: whole pixels, as `Picture`.
+    fn layout(&mut self, _: &mut Tree, _: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let scale = (limits.max().width / self.natural.width).min(1.0);
+        let (w, h) = (self.natural.width * scale, self.natural.height * scale);
+        layout::Node::new(Size::new(w.round().max(1.0), h.round().max(1.0)))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &iced::Renderer,
+        _: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, M>,
+        _: &Rectangle,
+    ) {
+        if self.targets.is_empty() {
+            return;
+        }
+        let b = layout.bounds();
+        let on = cursor.position_over(b).and_then(|p| self.at(b, p));
+        let hover = tree.state.downcast_mut::<Hover>();
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(i) = on {
+                    shell.publish(self.targets[i].1.clone());
+                    shell.capture_event();
+                }
+            }
+            iced::Event::Mouse(_) if hover.0 != on => {
+                hover.0 = on;
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(&self, _: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &iced::Renderer) -> mouse::Interaction {
+        let b = layout.bounds();
+        match cursor.position_over(b).and_then(|p| self.at(b, p)) {
+            Some(_) => mouse::Interaction::Pointer,
+            None => mouse::Interaction::None,
+        }
+    }
+
+    fn draw(&self, tree: &Tree, renderer: &mut iced::Renderer, _: &iced::Theme, _: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        use iced::advanced::svg::Renderer as _;
+        use iced::advanced::text::Renderer as _;
+        use iced::advanced::Renderer as _;
+        let b = layout.bounds();
+        renderer.draw_svg(iced::advanced::svg::Svg::new(self.svg.clone()), b, b);
+        let Some(i) = tree.state.downcast_ref::<Hover>().0.filter(|_| cursor.is_over(b)) else { return };
+        let Some((r, _)) = self.targets.get(i) else { return };
+        let node = self.place(b, *r);
+        renderer.fill_quad(
+            renderer::Quad { bounds: node.expand(2.0), border: iced::Border { color: self.accent, width: 2.0, radius: 4.0.into() }, ..Default::default() },
+            Color::TRANSPARENT,
+        );
+        // The tip under the node (over it, if the diagram ends there), on top of everything.
+        let size = 12.0;
+        let (w, h) = (CLICK_TIP.chars().count() as f32 * size * 0.6 + 12.0, size + 8.0);
+        let below = node.y + node.height + 6.0;
+        let y = if below + h <= b.y + b.height { below } else { (node.y - h - 6.0).max(b.y) };
+        let x = (node.center_x() - w / 2.0).clamp(b.x, (b.x + b.width - w).max(b.x));
+        let tip = Rectangle { x, y, width: w, height: h };
+        renderer.with_layer(*viewport, |r| {
+            r.fill_quad(
+                renderer::Quad { bounds: tip, border: iced::Border { color: self.accent, width: 1.0, radius: 4.0.into() }, ..Default::default() },
+                Color::from_rgb8(0x20, 0x20, 0x24),
+            );
+            let t = iced::advanced::text::Text {
+                content: CLICK_TIP.to_string(),
+                bounds: Size::new(f32::INFINITY, h),
+                size: iced::Pixels(size),
+                line_height: iced::advanced::text::LineHeight::Absolute(iced::Pixels(h)),
+                font: iced::Font::DEFAULT,
+                align_x: iced::advanced::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: iced::advanced::text::Shaping::Basic,
+                wrapping: iced::advanced::text::Wrapping::None,
+            };
+            r.fill_text(t, iced::Point::new(tip.center_x(), tip.y), Color::WHITE, *viewport);
+        });
+    }
 }
 
 /// Text with inline formulas (a paragraph, a heading, a table cell): its words and formulas in a
@@ -624,6 +913,40 @@ mod tests {
         let opts = usvg::Options { fontdb: Arc::new(fonts), ..Default::default() };
         assert!(svg.contains("<text") && !svg.contains("<foreignObject"), "labels must be SVG text");
         assert!(usvg::Tree::from_str(&svg, &opts).is_ok());
+    }
+
+    #[test]
+    fn change_maps_get_nibs_classes_loop_titles_and_node_boxes() {
+        let code = "flowchart LR\n  subgraph L[\"for each file\"]\n    W[\"crates/tide/src/pool.rs::fill\"]:::changed\n  end\n  class L loop\n  N[\"crates/tide/src/drain.rs\"]:::new\n  D@{ shape: cyl, label: \"db\" }\n  classDef new fill:#000\n  W --> D\n  N --> W\n";
+        let t = themed(code);
+        assert!(t.contains("subgraph L[\"↻ for each file\"]"), "{t}");
+        for name in ["changed", "removed", "context", "ext", "loop"] {
+            assert_eq!(t.matches(&format!("classDef {name} ")).count(), 1, "{name}: {t}");
+        }
+        assert_eq!(t.matches("classDef new ").count(), 1, "the author's own is kept, not added to");
+        assert_eq!(themed("sequenceDiagram\n  a->>b: hi\n"), "sequenceDiagram\n  a->>b: hi\n", "only flowcharts");
+        assert_eq!(loop_title("  subgraph L", &["L"]).as_deref(), Some("  subgraph L[\"↻ L\"]"));
+        assert_eq!(loop_title("subgraph L[each]", &["L"]).as_deref(), Some("subgraph L[↻ each]"));
+        assert_eq!(loop_title("subgraph M[each]", &["L"]), None);
+
+        let f = diagram(code).unwrap();
+        let names: Vec<(&str, Option<&str>)> = f.nodes.iter().map(|n| (n.path.as_str(), n.symbol.as_deref())).collect();
+        assert_eq!(names.len(), 2, "plain boxes only: {names:?}");
+        assert!(names.contains(&("crates/tide/src/pool.rs", Some("fill"))) && names.contains(&("crates/tide/src/drain.rs", None)), "{names:?}");
+        for n in &f.nodes {
+            let r = n.rect;
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.width > 1.0 && r.height > 1.0, "{n:?}");
+            assert!(r.x + r.width <= f.width + 1e-3 && r.y + r.height <= f.ascent + 1e-3, "inside the picture: {n:?} in {}x{}", f.width, f.ascent);
+        }
+        // The two boxes do not overlap: each is its own node.
+        let (a, b) = (f.nodes[0].rect, f.nodes[1].rect);
+        assert!(a.intersection(&b).is_none(), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn node_boxes_add_up_their_groups() {
+        let svg = "<svg viewBox=\"0 0 100 100\"><g transform=\"translate(10,20)\"><g/><g data-et=\"node\" data-id=\"A\" transform=\"translate(30, 40)\"><rect x=\"-5\" y=\"-4\" width=\"10\" height=\"8\"/><rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/></g></g><rect x=\"0\" y=\"0\" width=\"2\" height=\"2\"/></svg>";
+        assert_eq!(node_boxes(svg), vec![("A".to_string(), Rectangle { x: 35.0, y: 56.0, width: 10.0, height: 8.0 })]);
     }
 
     #[test]

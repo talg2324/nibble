@@ -57,6 +57,45 @@ pub fn check(root: &Path, plan: &str) -> Vec<String> {
     out
 }
 
+/// Where the plan's diagrams and the branch's changes disagree: a code node marked new, changed
+/// or removed whose file has no changes, and a changed file on no code node (notes and lock
+/// files aside). `changed`: the branch's files with changes, relative to the project's folder.
+/// Nothing when the plan has no flowchart.
+pub fn drift(plan: &str, changed: &[String]) -> Vec<String> {
+    let mut nodes: Vec<(String, String)> = Vec::new();
+    let mut any = false;
+    for (_, src) in mermaid_blocks(plan) {
+        let Ok(p) = merman_core::SemanticParser::new().parse_diagram_sync(&src) else { continue };
+        let SemanticDiagramModel::Flowchart(f) = p.model else { continue };
+        any = true;
+        for n in f.nodes.iter().filter(|n| n.shape.as_deref() == Some("square")) {
+            let Some(class) = n.classes.iter().find(|c| CHANGES.contains(&c.as_str())) else { continue };
+            let label = n.label.as_deref().unwrap_or(&n.id).trim().trim_matches('"').trim();
+            let path = label.split("::").next().unwrap_or_default().trim();
+            nodes.push((path.to_string(), class.clone()));
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut said = BTreeSet::new();
+    for (path, class) in &nodes {
+        if class != "context" && !changed.contains(path) && said.insert(path.as_str()) {
+            out.push(format!("`{path}` is :::{class} on the map, but your branch does not change it"));
+        }
+    }
+    const LOCKS: [&str; 5] = ["Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock"];
+    for file in changed {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        if file.ends_with(".md") || LOCKS.contains(&name) || nodes.iter().any(|(p, _)| p == file) {
+            continue;
+        }
+        out.push(format!("`{file}` changed, but is on no node of the map"));
+    }
+    out
+}
+
 /// The ```` ```mermaid ```` (or `~~~mermaid`) blocks of `md`: the line each starts on (1-based)
 /// and what is in it.
 fn mermaid_blocks(md: &str) -> Vec<(usize, String)> {
@@ -361,6 +400,23 @@ mod tests {
         assert!(check(&root, &plan("pie\n  \"a\" : 1\n"))[0].contains("use a flowchart"));
         assert_eq!(check(&root, &plan("sequenceDiagram\n  nib->>nibd: plan\n")), Vec::<String>::new());
         assert!(check(&root, "# T\n\n```mermaid\nflowchart LR\n  A[x --> \n```\n")[0].starts_with("diagram 1 (line 3): "));
+    }
+
+    #[test]
+    fn drift_is_what_the_map_and_the_branch_disagree_on() {
+        let p = plan("flowchart LR\n  A[\"crates/tide/src/pool.rs::fill\"]:::changed\n  B[\"crates/tide/src/drain.rs\"]:::new\n  C[\"crates/tided/src/serve.rs\"]:::context\n  D[\"crates/tide/src/pool.rs::Pool\"]:::changed\n");
+        let changed = |fs: &[&str]| fs.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(drift(&p, &changed(&["crates/tide/src/pool.rs", "crates/tide/src/drain.rs", "Cargo.lock", "docs/notes.md"])), Vec::<String>::new());
+        let got = drift(&p, &changed(&["crates/tide/src/drain.rs", "crates/tide/Cargo.toml", "crates/tided/src/serve.rs"]));
+        assert_eq!(
+            got,
+            [
+                "`crates/tide/src/pool.rs` is :::changed on the map, but your branch does not change it",
+                "`crates/tide/Cargo.toml` changed, but is on no node of the map",
+            ],
+            "a context node may change; a file is named once"
+        );
+        assert_eq!(drift("# No map\n", &changed(&["anything.rs"])), Vec::<String>::new());
     }
 
     #[test]

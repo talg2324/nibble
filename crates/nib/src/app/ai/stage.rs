@@ -1522,7 +1522,7 @@ impl App {
 
     /// How plans and the comments on them are drawn here.
     fn ai_plan_look(&self) -> plan::Look {
-        plan::Look::of(&self.theme, self.face.font, self.face.size.min(14.0))
+        plan::Look::of(&self.theme, self.face.font, self.face.size.min(14.0), self.ai.image_zoom_delay)
     }
 
     /// A plan the shown agent handed over. The one it is waiting on (`ok` is `None` and it is
@@ -1573,7 +1573,7 @@ impl App {
             .style(|_: &iced::Theme, _: button::Status| button::Style::default());
             let mut body = column![head].spacing(10);
             if p.open {
-                body = body.push(plan::view(p, &look, false, on));
+                body = body.push(plan::view(p, &look, false, on, None));
             }
             let edge = c;
             return container(body).padding([6, 10]).width(Length::Fill).style(move |_| container::Style { border: Border { color: Color { a: 0.5, ..edge }, width: 1.0, radius: 6.0.into() }, ..Default::default() }).into();
@@ -1607,7 +1607,8 @@ impl App {
         }
         let hint = if p.comments.draft.is_some() { "" } else { "↑↓ select a row · ⇧↑↓ several · ↵ comment on them · type below to reply to the whole plan" };
         let warn = th.warn;
-        let card = column![head, plan::view(p, &look, true, on), container(space().height(1)).width(Length::Fill).style(move |_| container::Style { background: Some(Color { a: 0.4, ..dim }.into()), ..Default::default() }), keys, small(hint.into(), dim)].spacing(10);
+        // Approved before there are changes: nothing to click through to.
+        let card = column![head, plan::view(p, &look, true, on, None), container(space().height(1)).width(Length::Fill).style(move |_| container::Style { background: Some(Color { a: 0.4, ..dim }.into()), ..Default::default() }), keys, small(hint.into(), dim)].spacing(10);
         container(card).padding(Padding { left: 6.0, right: 12.0, top: 10.0, bottom: 10.0 }).width(Length::Fill).style(move |_| container::Style {
             background: Some(Color { a: 0.35, ..panel }.into()),
             border: Border { color: warn, width: 1.0, radius: 6.0.into() },
@@ -1762,6 +1763,8 @@ impl App {
                         math: Some(&t.math),
                         images: Some((&t.images, self.ai.image_zoom_delay, look)),
                         blocks: Some(Blocks::new(&ai.feed_sel, shown, i, sel_bg)),
+                        zoom: Some(self.ai.image_zoom_delay),
+                        links: None,
                     };
                     // Outlined, on the feed's own background: the reply stands apart from the steps
                     // around it without competing with the user's filled bubble.

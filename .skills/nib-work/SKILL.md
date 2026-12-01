@@ -106,6 +106,12 @@ names files in several packages with no diagram; `nib-work start` holds a plan y
 for approval to the same. **Before you hand a plan over, run `nib-work check FILE`** and fix
 what it says.
 
+In the Review tab, a code node whose file your branch changes can be clicked: it takes the user
+to that file, at the symbol. So keep the map true to the work: `nib-mail done` holds you back
+once when a node marked new, changed or removed has no changes, or a file you changed is on no
+node (notes and lock files aside). Record the plan again with what you did, or, if the map is
+right as it is, run `nib-mail done` again.
+
 **To hand it over** (Claude Code): load the plan tools if they are deferred
 (`ToolSearch` with `select:EnterPlanMode,ExitPlanMode`), call `EnterPlanMode`, research, then
 `ExitPlanMode` with the plan. nib shows it rendered in the chat; the user approves it or sends

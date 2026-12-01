@@ -514,6 +514,9 @@ pub fn run_in(dir: &Path, me: &str, root: Option<&Path>, args: &[String]) -> (St
                     1,
                 );
             }
+            if let Some(why) = crate::work::drift_refusal(dir, me) {
+                return (why, 1);
+            }
             let text = serde_json::to_string(&Report::Finished(f)).unwrap_or_default();
             match post_from(dir, me, &Letter { from: my_name, to: NIB.to_string(), text, at: now() }) {
                 Ok(()) => ("the user has your summary: they accept it (and end this session) or tell you what is left. Stop here and wait.".to_string(), 0),

@@ -6,7 +6,7 @@
 //! Comments are on the plan's source lines (`comment`), so what goes back to the agent quotes
 //! the exact text it wrote.
 
-use super::code::MarkdownViewer;
+use super::code::{Links, MarkdownViewer};
 use super::comment::{self, Comment, Comments};
 use super::Message;
 use crate::math;
@@ -83,6 +83,8 @@ pub enum PlanMsg {
     Remove(String),
     /// Show it whole / just its title.
     Fold,
+    /// A code node of a diagram in it was clicked: its path, and its symbol (`path::symbol`).
+    Node(String, Option<String>),
 }
 
 impl Plan {
@@ -205,6 +207,8 @@ impl Plan {
             PlanMsg::Cancel => self.cancel(),
             PlanMsg::Remove(id) => self.comments.remove(&id),
             PlanMsg::Fold => self.open = !self.open,
+            // For whoever shows it with links (the Review tab).
+            PlanMsg::Node(..) => {}
         }
     }
 
@@ -474,11 +478,15 @@ pub struct Look {
     pub lit: Color,
     /// Rows changed since the version before, and the marks where rows were dropped.
     pub changed: Color,
+    /// How long the mouse rests on a diagram before it is shown bigger.
+    pub zoom: std::time::Duration,
+    /// The frame on a diagram's node that can be clicked.
+    pub accent: Color,
 }
 
 impl Look {
     /// In the theme's colours: prose in the UI face, code in `mono`, at `size` (≤ 14 reads best).
-    pub fn of(th: &crate::theme::Theme, mono: iced::Font, size: f32) -> Look {
+    pub fn of(th: &crate::theme::Theme, mono: iced::Font, size: f32, zoom: std::time::Duration) -> Look {
         let mut style = markdown::Style::from_palette(iced::Theme::Dark.palette());
         style.link_color = th.accent;
         style.inline_code_color = th.scope("string");
@@ -490,14 +498,20 @@ impl Look {
             mono,
             lit: Color { a: 0.35, ..th.selection },
             changed: th.warn,
+            zoom,
+            accent: th.accent,
         }
     }
 }
 
+/// The files with changes, and what a click on a diagram's node naming one of them sends.
+pub type NodeLinks<'a> = (&'a HashSet<String>, fn(String, Option<String>) -> Message);
+
 /// The plan, row by row, with its comments under the lines they are on. `live`: it can be
 /// picked from and commented on (otherwise the comments show as they were sent). `on`: wraps
-/// what it publishes.
-pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) -> Message + Copy + 'a) -> Element<'a, Message> {
+/// what it publishes. `links`: the files with changes, whose nodes in its diagrams can be
+/// clicked, and what a click sends (`None`: none can).
+pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) -> Message + Copy + 'a, links: Option<NodeLinks<'a>>) -> Element<'a, Message> {
     let c = look.comment;
     let draft = plan.comments.draft.as_ref().filter(|_| live);
     let sel = plan.sel.filter(|_| live).map(|(a, b)| (a.min(b), a.max(b)));
@@ -530,7 +544,8 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
             _ => ("", c.dim),
         };
         let gutter = container(text(mark).size(c.size + 3.0).color(color)).width(Length::Fixed(14.0));
-        let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: Some(&r.math), images: None, blocks: None };
+        let links = links.map(|(paths, on)| Links { paths, on, accent: look.accent });
+        let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: Some(&r.math), images: None, blocks: None, zoom: Some(look.zoom), links };
         let body = container(markdown::view_with(r.md.items(), look.markdown, &viewer)).padding(Padding { left: r.depth.saturating_sub(1) as f32 * 22.0, ..Padding::ZERO }).width(Length::Fill);
         let tint = if picked || in_draft {
             Some(look.lit)
