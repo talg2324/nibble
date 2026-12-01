@@ -19,14 +19,14 @@ Agents get API access to the editor with no MCP needed.
   </tr>
 </table>
 
-> **Status: v0.5.** Early, used daily, moving fast. Expect rough edges and breaking changes. Prebuilt for macOS (Apple silicon), Linux (x86_64) and Windows (x86_64), for local projects and SSH remotes; nibble also runs inside WSL. See [Install](#install), or [build it from source](#building-from-source).
+> **Status: v0.6.** Early, used daily, moving fast. Expect rough edges and breaking changes. Prebuilt for macOS (Apple silicon), Linux (x86_64) and Windows (x86_64), for local projects and SSH remotes; nibble also runs inside WSL. See [Install](#install), or [build it from source](#building-from-source).
 
 ## Why nibble
 
 With coding agents, the human is the bottleneck. Agents get a lot done fast, and without oversight it turns into slop. nibble is built so one person can keep up with several agents working at once.
 
 - **See the agents work.** Every read, edit and command is a step you can watch; Follow replays them in the editor; the mailbox shows what agents tell each other. One key freezes them all so you can step in.
-- **Review where you chat.** Comment on an agent's plan or diff and send it back. Accepting lands its branch as one commit.
+- **Review where you chat.** Comment on an agent's plan or diff and send it back. Accepting lands its branch as one commit. A reviewer agent can go back and forth with it first, so what reaches you has already had a code review.
 - **No provider lock-in.** Claude Code, Codex, OpenCode and local models side by side. Switch provider or model mid-chat.
 - **The editor UI is an API.** Anything with a shortcut is a command agents and scripts can run with `nib ctl`. No MCP, no screen control. Agents see your app's pages through `nib-web`, which opens pages served by the machine they run on and no others. (A page may still load what it references from elsewhere, as it would in your browser: images, fonts, API calls.)
 - **Remote-first, nothing to install.** nibble uploads its daemon over SSH. Terminals, language servers, git and agents run where the code is.
@@ -165,7 +165,9 @@ Open the agents tab with ⌘⇧I. Pick an assistant and model, type a task, and 
 - **Modes**: auto by default, or manual, accept-edits and plan. Claude Code asks through a permission card in manual mode. Codex can pause for questions through its app-server; its per-action permission cards are not yet wired into nibble. For Codex, manual and plan run read-only, while auto and accept-edits use its workspace-write sandbox.
 - **Thinking and system prompt**: the **thinking** dropdown in the header offers the levels the assistant has (Claude Code: low to max; Codex: the selected model's supported levels from its catalog) or its own default. The **system** pane, beside terminal and skills, holds text added to the assistant's system prompt. Both are taken when the agent's session starts; each agent keeps its own, and new agents (in this nib or the next) start with the last ones set, kept in `[ai] effort` / `prompt` in config.toml.
 - **Panic** (`ctrl+.`): every agent freezes at once (its process tree is suspended, not killed). A dialog lists them; release, and the ones you marked stop while the rest carry on where they were.
-- **Done means done.** When an agent finishes a clear job, it says so with a short summary (what was asked, what it found, what it did). Its row turns green; ⌘↵ accepts and closes it.
+- **Plans you can read at a glance.** A plan carries a change map (a Mermaid diagram of the files and functions it will touch), drawn in the plan pane; `nib-work` refuses one that names paths or symbols that don't exist. When an agent sends a revised plan, what changed since the version you commented on is highlighted in yellow. ⌘↵ sends a plan back with your comments, or approves it, from anywhere while the agents tab shows it.
+- **Done means done.** When an agent finishes a clear job, it says so with a short summary (what was asked, what it found, what it did) in a card at the end of its chat. Its row turns green; ⌘↵ lands its work and closes it, ⌥⌘↵ lands it as one commit and keeps the agent going on the same branch. Unsent review comments make **Send** the main button instead.
+- **Auto-review**: when an agent says it is done, nibble can start a reviewer agent first, shown as a sub-agent under it. The reviewer reads the plan and the diff, comments on lines with `nib-review`, sends rounds back, and signs off; only then are you asked. The header's **auto-review** pill picks the scrutiny level (off, low, medium (the default) or high), each with its own editable prompt, and the pane picks the reviewer's assistant, model and thinking and the number of rounds (1–5 or ∞). The reviewer may be a different assistant from the agent it reviews.
 - **Worktree-per-feature (WPF)**, the switch beside terminal / skills / system, on by default: every agent that changes files does it on a branch of its own in a work tree of its own (`nib-work`), and ⌘↵ lands that branch on yours as one commit. nibble holds agents to it: the first message says so, Claude Code's edit tools are refused in your project folder, an agent that changes a file there anyway is told to move it (`nib-work start --carry`), and an agent that still has files there cannot say it is done; ⌘↵ sends it back instead of leaving them uncommitted in your tree. Off (`[ai] worktree_per_feature = false` in config.toml, or `nib ctl ai wpf off`): agents edit your project folder, nothing is committed for them, and the done card lists the files left in your tree.
 - **History**: every conversation is kept per project (⌘⇧H). Search it, reopen one and continue, or replay it in Follow mode.
 - **`/` and `@`**: `/` offers commands (`/clear`, `/compact`, `/model`) and skills; `@` attaches files and folders. Paste or drop pictures into a message; a dropped GIF reaches the model as a contact sheet of its frames.
@@ -214,6 +216,8 @@ nibble ships its own [agent skills](.skills) as plain, editable `SKILL.md` files
 |---|---|
 | [`nib-control`](.skills/nib-control/SKILL.md) | see and drive nibble with `nib ctl` instead of asking for screen control |
 | [`nib-agent-mailbox`](.skills/nib-agent-mailbox/SKILL.md) | coordinate with the other agents in the project |
+| [`nib-work`](.skills/nib-work/SKILL.md) | plan a change you can see and comment on, do it on a branch and work tree of its own, and hand it over to land as one commit |
+| [`nib-review`](.skills/nib-review/SKILL.md) | review another agent's plan and diff as nibble's auto-reviewer, in rounds, and sign off |
 | [`nib-finished`](.skills/nib-finished/SKILL.md) | tell you a clear job is done, with a short summary |
 | [`nib-subagents`](.skills/nib-subagents/SKILL.md) | tell its own hidden helpers from an agent in your agents tab, and start the one you meant |
 | [`nib-artifacts`](.skills/nib-artifacts/SKILL.md) | put scratch files, plots and logs in scratch or NIBDIR, not in your repo |
@@ -318,7 +322,8 @@ Editing is built on [helix-core](https://github.com/helix-editor/helix) (rope, s
 - [x] **v0.3**: localhost integration: see web servers running on the remote (dev servers, notebooks, dashboards) inside nibble, with agents able to read and act on the page.
 - [x] **v0.4**: prebuilt releases. GitHub Actions build nibble for macOS, Linux and Windows and publish each tagged version with its Linux daemons and prebuilt grammars; one-line installers for macOS / Linux / WSL and Windows; polish.
 - [x] **v0.5**: documents and polish. Typst and LaTeX compile on save, with errors on their lines and the PDF as the tab's preview; ⌘N opens another window; editor and chat niceties (auto-closing brackets, double-click selects a word, selectable chat, copy a picture, ⌘↵ sends a reviewed plan); Windows-Terminal keys and a WSL Start-menu entry.
-- [ ] **v0.6**: model routing: nibble picks the model (and thinking level) for each task, with a small local model deciding and the user able to override.
+- [x] **v0.6**: reviewing agents' work, documents and speed. Auto-review: a reviewer agent goes back and forth with an agent before you are asked; plans carry Mermaid change maps and revised plans highlight what changed; the done card lives in the chat, with land & keep going; Word and PDF review (`nib-doc`, a read-only .docx tab, comment sidebars); a faster editor, previews, agents tab and background polling; nibble's skills reach only the agents nibble runs.
+- [ ] **TBD**: model routing: nibble picks the model (and thinking level) for each task, with a small local model deciding and the user able to override.
 
 ## Contributing
 
