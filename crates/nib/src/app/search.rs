@@ -77,6 +77,8 @@ pub struct State {
     query: LineInput,
     target: Option<Target>,
     hits: Vec<Hit>,
+    /// `hits` as marks for the editor, made when they change (not on every view).
+    marks: Vec<Mark>,
     /// The tab's `Document::version` the hits were found in.
     version: u64,
     current: usize,
@@ -157,6 +159,7 @@ impl App {
         let s = &mut self.search;
         s.open = false;
         s.hits.clear();
+        s.marks.clear();
         s.searching = false;
         if let Some(c) = s.call.take() {
             c.err("search closed");
@@ -214,6 +217,11 @@ impl App {
             Some(Target::Tab(_)) => hits.iter().position(|h| h.from >= origin).unwrap_or(0),
             // A chat is read from the end: the latest match first.
             _ => hits.len().saturating_sub(1),
+        };
+        let color = Color { a: 0.28, ..self.theme.warn };
+        self.search.marks = match self.search.target {
+            Some(Target::Tab(_)) => hits.iter().map(|h| Mark { from: h.from, to: h.to, color, rows: false }).collect(),
+            _ => Vec::new(),
         };
         self.search.hits = hits;
     }
@@ -371,13 +379,12 @@ impl App {
     }
 
     /// The matches to tint in `tab` (the current one is the selection).
-    pub(super) fn search_marks(&self, tab: &Tab) -> Vec<Mark> {
+    pub(super) fn search_marks(&self, tab: &Tab) -> &[Mark] {
         let s = &self.search;
         if !s.open || s.scope != Scope::Local || s.target != Some(Target::Tab(tab.id)) || s.version != tab.doc.version() {
-            return Vec::new();
+            return &[];
         }
-        let color = Color { a: 0.28, ..self.theme.warn };
-        s.hits.iter().map(|h| Mark { from: h.from, to: h.to, color, rows: false }).collect()
+        &s.marks
     }
 
     /// Turn `turn` of chat `chat`, outlined when the current match is in it.

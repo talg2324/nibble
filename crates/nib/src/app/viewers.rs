@@ -22,7 +22,70 @@ use nib_proto::Request;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// How long typing pauses before a rendered view (preview, table, picture) is made again.
+const DERIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// A rendered view made from one version of a tab's text (off the UI thread). One at a time,
+/// moved once: the size difference between variants doesn't matter.
+#[allow(clippy::large_enum_variant)]
+enum Fresh {
+    Table(Table),
+    Preview(markdown::Content, SourceMap, math::Formulas, Vec<u64>),
+    /// The picture, or why the text isn't valid SVG.
+    Svg(Result<svg::Handle, String>),
+}
+
+/// Make the rendered view of a `kind` file with this text. `None`: not a kind that has one.
+fn build(kind: Kind, text: &str, delimiter: Option<u8>) -> Option<Fresh> {
+    Some(match kind {
+        Kind::Csv => Fresh::Table(Table::parse(text, delimiter)),
+        Kind::Markdown | Kind::Html => {
+            let (content, map, math) = preview::render(kind, text);
+            let hashes = block_hashes(text, &map.top, content.items().len());
+            Fresh::Preview(content, map, math, hashes)
+        }
+        Kind::Svg => Fresh::Svg(match usvg::Tree::from_str(text, &usvg::Options::default()) {
+            Ok(_) => Ok(svg::Handle::from_memory(text.as_bytes().to_vec())),
+            Err(e) => Err(e.to_string()),
+        }),
+        _ => return None,
+    })
+}
+
+/// A hash of each top-level block's source (from its first line to the next block's): blocks
+/// whose source is unchanged keep their measured height across edits. Empty: no source map.
+fn block_hashes(text: &str, lines: &[usize], n: usize) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    if lines.len() != n {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let at = |line: usize| starts.get(line).copied().unwrap_or(text.len());
+    (0..n)
+        .map(|i| {
+            let from = at(lines[i]);
+            let to = lines.get(i + 1).map_or(text.len(), |&l| at(l)).max(from);
+            let mut h = std::hash::DefaultHasher::new();
+            text[from..to].hash(&mut h);
+            h.finish()
+        })
+        .collect()
+}
+
+/// `Fresh` in a message (messages are cloned; the first to take it gets it).
+#[derive(Clone)]
+pub struct Built {
+    version: u64,
+    fresh: Arc<Mutex<Option<Fresh>>>,
+}
+
+impl std::fmt::Debug for Built {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Built({})", self.version)
+    }
+}
 
 /// The rendered side of a Markdown / HTML tab.
 pub struct Preview {
@@ -35,8 +98,10 @@ pub struct Preview {
     images: HashMap<String, Option<PreviewImage>>,
     /// Which source position each rendered block comes from.
     map: SourceMap,
-    /// Top of each top-level block in the rendered body, as last laid out (written by `Probe`).
-    tops: RefCell<Vec<f32>>,
+    /// Where the blocks are (written by `Probe`).
+    measure: RefCell<Measure>,
+    /// `block_hashes` of `content`.
+    hashes: Vec<u64>,
     pub(super) scroll: PreviewScroll,
 }
 
@@ -50,6 +115,66 @@ pub(super) struct PreviewScroll {
     content_h: f32,
     /// `Tab::top` the two were last lined up at; the preview follows when the editor moves off it.
     synced_top: Option<usize>,
+}
+
+/// Where the preview's blocks are: from a full layout, carried over edits (`remap`) and kept up
+/// to date by the layout of the blocks that are built. While it fits (`Fit`, and the width),
+/// only the blocks near the scroll window are built, with space for the rest.
+#[derive(Default, Clone)]
+struct Measure {
+    /// Top of each top-level block in the body.
+    tops: Vec<f32>,
+    /// The body's height, and the width it was laid out at.
+    height: f32,
+    width: f32,
+    /// What it was laid out for.
+    fit: Option<Fit>,
+    /// Laid out since at another width: the next view builds it all again.
+    stale: bool,
+    /// Blocks an edit changed, their tops guessed: built (and so measured) with the window.
+    pending: Option<std::ops::Range<usize>>,
+    /// The built blocks came out another height than the room left for them: build again.
+    dirty: bool,
+}
+
+/// An edit that changed more blocks than this, or this far from the scroll window, is measured
+/// by laying out the whole preview again.
+const MAX_PENDING: usize = 64;
+
+impl Measure {
+    /// Carry the measurement over an edit: blocks before and after the changed ones (`old` and
+    /// `new` are `block_hashes`) keep their tops, the changed ones get a guess and are `pending`.
+    /// The default (measure it all) when that isn't worth it.
+    fn remap(self, old: &[u64], new: &[u64]) -> Measure {
+        let n = old.len();
+        if self.fit.is_none() || self.stale || self.pending.is_some() || self.tops.len() != n || n == 0 || new.is_empty() {
+            return Measure::default();
+        }
+        let p = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let q = old[p..].iter().rev().zip(new[p..].iter().rev()).take_while(|(a, b)| a == b).count();
+        let (old_mid, mid) = (p..n - q, p..new.len() - q);
+        if mid.len() > MAX_PENDING {
+            return Measure::default();
+        }
+        let top = |i: usize| self.tops.get(i).copied().unwrap_or(self.height);
+        let (start, end) = (top(old_mid.start), top(old_mid.end));
+        let k = mid.len() as f32;
+        let mut tops = self.tops[..p].to_vec();
+        tops.extend(mid.clone().map(|i| start + (end - start) * (i - p) as f32 / k));
+        tops.extend_from_slice(&self.tops[n - q..]);
+        // The block after the changed ones too: its top is where their height shows.
+        let pending = p.min(new.len() - 1)..(mid.end + 1).min(new.len());
+        Measure { tops, pending: Some(pending), ..self }
+    }
+}
+
+/// What the preview's geometry depends on besides the pane's width and its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fit {
+    zoom: u32,
+    font_size: u32,
+    /// How many of its images have arrived.
+    images: usize,
 }
 
 /// The rendered body sits this far inside the scrollable.
@@ -78,7 +203,8 @@ fn interpolate(points: &[(f32, f32)], x: f32) -> f32 {
 impl Preview {
     /// (source line, preview offset) pairs that should be at the top of their panes together.
     fn anchors(&self, lines: usize) -> Vec<(f32, f32)> {
-        let tops = self.tops.borrow();
+        let m = self.measure.borrow();
+        let tops = &m.tops;
         let max_y = (self.scroll.content_h - self.scroll.view_h).max(0.0);
         let mut pts = vec![(0.0, 0.0)];
         if tops.len() == self.map.top.len() {
@@ -101,12 +227,34 @@ impl Preview {
     }
 }
 
-/// Lays out its content unchanged and reports where the content's children ended up.
+/// Lays out its content unchanged. Holding the whole body (`full`), reports where the content's
+/// children ended up; holding a window of it, asks for `remeasure` if the width changed.
 struct Probe<'a, Message> {
     content: Element<'a, Message>,
-    tops: &'a RefCell<Vec<f32>>,
+    measure: &'a RefCell<Measure>,
     /// What each child of `content` holds; empty: one top-level block each.
     shapes: Vec<Shape>,
+    /// The whole body, laid out for this.
+    full: Option<Fit>,
+    /// Otherwise: which blocks the content's middle child holds, and the space between blocks.
+    range: std::ops::Range<usize>,
+    spacing: f32,
+    remeasure: Message,
+}
+
+/// The top of each top-level block in a laid-out body (see `Probe::shapes`).
+fn block_tops(node: &layout::Node, shapes: &[Shape]) -> Vec<f32> {
+    if shapes.is_empty() {
+        return node.children().iter().map(|c| c.bounds().y).collect();
+    }
+    let mut tops = Vec::new();
+    for (c, shape) in node.children().iter().zip(shapes) {
+        match *shape {
+            Shape::Run => tops.extend(c.children().iter().map(|b| c.bounds().y + b.bounds().y)),
+            Shape::One(n) => tops.extend(std::iter::repeat_n(c.bounds().y, n)),
+        }
+    }
+    tops
 }
 
 /// What one child of the preview's body is made of.
@@ -118,7 +266,7 @@ enum Shape {
     One(usize),
 }
 
-impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Probe<'_, Message> {
+impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Probe<'_, Message> {
     fn tag(&self) -> tree::Tag {
         self.content.as_widget().tag()
     }
@@ -135,18 +283,41 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Probe<'_, Message
         self.content.as_widget().size()
     }
     fn layout(&mut self, tree: &mut Tree, renderer: &iced::Renderer, limits: &layout::Limits) -> layout::Node {
+        let t0 = std::time::Instant::now();
         let node = self.content.as_widget_mut().layout(tree, renderer, limits);
-        let mut tops = Vec::new();
-        if self.shapes.is_empty() {
-            tops.extend(node.children().iter().map(|c| c.bounds().y));
-        }
-        for (c, shape) in node.children().iter().zip(&self.shapes) {
-            match *shape {
-                Shape::Run => tops.extend(c.children().iter().map(|b| c.bounds().y + b.bounds().y)),
-                Shape::One(n) => tops.extend(std::iter::repeat_n(c.bounds().y, n)),
+        crate::timing::report("layout", "preview", t0.elapsed(), nib_proto::timing::SLOW_UI);
+        let mut m = self.measure.borrow_mut();
+        let width = limits.max().width;
+        let Some(fit) = self.full else {
+            if (width - m.width).abs() > 0.5 {
+                m.stale = true;
+                return node;
             }
-        }
-        *self.tops.borrow_mut() = tops;
+            // The built blocks, measured: their tops; what follows moves by what they grew.
+            let (r, s) = (self.range.clone(), self.spacing);
+            let Some(win) = node.children().get(1) else { return node };
+            let local = block_tops(win, &self.shapes);
+            if local.len() != r.len() || r.end > m.tops.len() {
+                return node;
+            }
+            let above = m.tops[r.start];
+            let end = m.tops.get(r.end).map_or(m.height, |&t| t - s);
+            let grew = above + win.size().height - end;
+            for (t, y) in m.tops[r.clone()].iter_mut().zip(local) {
+                *t = above + y;
+            }
+            if grew.abs() > 0.5 {
+                m.tops[r.end..].iter_mut().for_each(|t| *t += grew);
+                m.height += grew;
+                m.dirty = true;
+            }
+            if m.pending.as_ref().is_some_and(|p| r.start <= p.start && p.end <= r.end) {
+                m.pending = None;
+            }
+            return node;
+        };
+        let tops = block_tops(&node, &self.shapes);
+        *m = Measure { tops, height: node.size().height, width, fit: Some(fit), ..Default::default() };
         node
     }
     fn operate(
@@ -169,6 +340,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Probe<'_, Message
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if self.full.is_none() {
+            let mut m = self.measure.borrow_mut();
+            if m.stale || m.dirty {
+                m.dirty = false;
+                shell.publish(self.remeasure.clone());
+            }
+        }
         self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
     }
     fn mouse_interaction(
@@ -205,7 +383,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Probe<'_, Message
     }
 }
 
-impl<'a, Message: 'a> From<Probe<'a, Message>> for Element<'a, Message> {
+impl<'a, Message: Clone + 'a> From<Probe<'a, Message>> for Element<'a, Message> {
     fn from(p: Probe<'a, Message>) -> Self {
         Element::new(p)
     }
@@ -350,24 +528,32 @@ fn heading_size(settings: markdown::Settings, level: &markdown::HeadingLevel) ->
     .0
 }
 
-/// The preview body: Iced's rendering, with the blocks HTML centered or put side by side
-/// (`places`) taken out of the flow and set where it asked.
+/// The preview body, or the blocks `range` of it: Iced's rendering, with the blocks HTML centered
+/// or put side by side (`places`) taken out of the flow and set where it asked. `range` doesn't
+/// split a row of side-by-side blocks.
 fn laid_out<'a>(
     items: &'a [markdown::Item],
     places: &[Place],
+    range: std::ops::Range<usize>,
     settings: markdown::Settings,
     viewer: &Viewer<'a>,
 ) -> (Element<'a, Message>, Vec<Shape>) {
+    // As `markdown::view_with`, numbering each block from the start of its run (a heading's top
+    // padding depends on it), wherever the range starts.
+    let flow = |from: usize, to: usize, run: usize| -> Element<'a, Message> {
+        column((from..to).map(|k| markdown::item(viewer, settings, &items[k], k - run))).spacing(settings.spacing.0).into()
+    };
     if places.len() != items.len() {
-        return (markdown::view_with(items, settings, viewer), Vec::new());
+        return (flow(range.start, range.end, 0), Vec::new());
     }
-    let (mut kids, mut shapes, mut i) = (Vec::new(), Vec::new(), 0);
-    while i < items.len() {
-        let end = |from: usize, same: &dyn Fn(Place) -> bool| (from..items.len()).find(|&j| !same(places[j])).unwrap_or(items.len());
+    let (mut kids, mut shapes, mut i) = (Vec::new(), Vec::new(), range.start);
+    while i < range.end {
+        let end = |from: usize, same: &dyn Fn(Place) -> bool| (from..range.end).find(|&j| !same(places[j])).unwrap_or(range.end);
         match places[i] {
             Place::Flow => {
                 let j = end(i, &|p| p == Place::Flow);
-                kids.push(markdown::view_with(&items[i..j], settings, viewer));
+                let run = (0..i).rev().find(|&k| places[k] != Place::Flow).map_or(0, |k| k + 1);
+                kids.push(flow(i, j, run));
                 shapes.push(Shape::Run);
                 i = j;
             }
@@ -392,6 +578,36 @@ fn laid_out<'a>(
         }
     }
     (column(kids).spacing(settings.spacing.0).into(), shapes)
+}
+
+/// The blocks to build for a preview scrolled to `scroll`: those within a screen of the visible
+/// part, never splitting a row of side-by-side blocks. `None`: build them all (nothing measured
+/// that fits, or nothing to scroll).
+fn window(m: &Measure, fit: Fit, places: &[Place], scroll: PreviewScroll) -> Option<std::ops::Range<usize>> {
+    let n = m.tops.len();
+    if m.fit != Some(fit) || m.stale || n == 0 || scroll.view_h <= 0.0 {
+        return None;
+    }
+    let y = scroll.y - PREVIEW_PAD;
+    let (y0, y1) = (y - scroll.view_h, y + 2.0 * scroll.view_h);
+    let mut a = m.tops.partition_point(|&t| t <= y0).saturating_sub(1);
+    let mut b = m.tops.partition_point(|&t| t < y1).max(a + 1);
+    if let Some(p) = &m.pending {
+        if p.start > b + MAX_PENDING || p.end + MAX_PENDING < a {
+            return None;
+        }
+        (a, b) = (a.min(p.start), b.max(p.end));
+    }
+    if places.len() == n {
+        let same_row = |i: usize, j: usize| matches!((places[i], places[j]), (Place::Cell { row: p, .. }, Place::Cell { row: q, .. }) if p == q);
+        while a > 0 && same_row(a - 1, a) {
+            a -= 1;
+        }
+        while b < n && same_row(b - 1, b) {
+            b += 1;
+        }
+    }
+    (a > 0 || b < n).then_some(a..b)
 }
 
 impl<'a> markdown::Viewer<'a, Message> for Viewer<'a> {
@@ -491,6 +707,7 @@ impl Tab {
             media: None,
             table: None,
             table_version: 0,
+            derive_due: None,
             preview: None,
             svg: None,
             lsp_synced: None,
@@ -515,6 +732,17 @@ impl Tab {
     /// Shows something other than the editable text, so typing and cursor keys don't apply.
     pub(super) fn passive(&self) -> bool {
         self.diff || self.web.is_some() || self.media.is_some() || (self.kind == Kind::Csv && self.rendered)
+    }
+
+    /// The document version its rendered view was made from: `None` it has none (not one of
+    /// the kinds rendered here), `Some(None)` none made yet.
+    fn derived_version(&self) -> Option<Option<u64>> {
+        match self.kind {
+            Kind::Csv => Some(self.table.as_ref().map(|_| self.table_version)),
+            Kind::Markdown | Kind::Html => Some(self.preview.as_ref().map(|p| p.version)),
+            Kind::Svg => Some(self.svg.as_ref().map(|p| p.version)),
+            _ => None,
+        }
     }
 
     fn csv_delimiter(&self) -> Option<u8> {
@@ -683,46 +911,103 @@ impl App {
         if !tab.rendered && tab.kind == Kind::Csv {
             self.follow_cursor();
         }
-        Task::none()
+        // Switched on with a view made before edits: bring it up to date now, not after a pause.
+        self.derive_at_once()
     }
 
-    /// Bring the active tab's table / preview up to date with its text. Runs after every update,
-    /// so the rendered view follows edits as they happen.
+    /// Bring the active tab's table / preview up to date with its text. Runs after every update.
+    /// Nothing on screen yet: rendered at once. Out of date (typing): rendered off the UI thread
+    /// once the typing pauses (`DeriveDue`), the old view staying on screen until then.
     pub(super) fn refresh_derived(&mut self) -> Task<Message> {
-        let rows = self.rows;
         let Some(tab) = self.tabs.get_mut(self.active) else { return Task::none() };
         if !tab.rendered || tab.media.is_some() {
             return Task::none();
         }
         let version = tab.doc.version();
-        match tab.kind {
-            Kind::Csv => {
-                if tab.table.is_none() || tab.table_version != version {
-                    let sort = tab.table.as_ref().and_then(|t| t.sort);
-                    let mut table = Table::parse(&tab.doc.text.to_string(), tab.csv_delimiter());
-                    table.set_sort(sort);
-                    tab.top = tab.top.min(table.len().saturating_sub(rows.min(table.len())));
-                    tab.table = Some(table);
-                    tab.table_version = version;
-                }
+        match tab.derived_version() {
+            Some(Some(v)) if v == version => Task::none(),
+            Some(None) => self.derive_at_once(),
+            Some(Some(_)) if tab.derive_due == Some(version) => Task::none(),
+            Some(Some(_)) => {
+                tab.derive_due = Some(version);
+                let id = tab.id;
+                Task::perform(super::async_sleep(DERIVE_PAUSE), move |_| Message::DeriveDue(id, version))
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Render the active tab's rendered view now, on this thread, if it is out of date.
+    fn derive_at_once(&mut self) -> Task<Message> {
+        let Some(tab) = self.tabs.get(self.active) else { return Task::none() };
+        let version = tab.doc.version();
+        if !tab.rendered || tab.media.is_some() || tab.derived_version().is_none_or(|v| v == Some(version)) {
+            return Task::none();
+        }
+        match build(tab.kind, &tab.doc.text.to_string(), tab.csv_delimiter()) {
+            Some(fresh) => self.install(self.active, version, fresh),
+            None => Task::none(),
+        }
+    }
+
+    /// Typing paused: render tab `id`'s view off the UI thread, if the text is still as it was.
+    pub(super) fn on_derive_due(&mut self, id: u64, version: u64) -> Task<Message> {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else { return Task::none() };
+        if !tab.rendered || tab.doc.version() != version {
+            return Task::none();
+        }
+        // A rope clone is cheap (shared nodes); the text is flattened on the worker.
+        let (text, kind, delimiter) = (tab.doc.text.clone(), tab.kind, tab.csv_delimiter());
+        Task::perform(async move { build(kind, &text.to_string(), delimiter) }, move |fresh| {
+            Message::Derived(id, Built { version, fresh: Arc::new(Mutex::new(fresh)) })
+        })
+    }
+
+    /// A rendered view arrived: shown unless something newer already is.
+    pub(super) fn on_derived(&mut self, id: u64, built: Built) -> Task<Message> {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return Task::none() };
+        let Some(fresh) = built.fresh.lock().ok().and_then(|mut f| f.take()) else { return Task::none() };
+        if self.tabs[i].derived_version().flatten().is_some_and(|v| v >= built.version) {
+            return Task::none();
+        }
+        self.install(i, built.version, fresh)
+    }
+
+    /// Put `fresh`, made from `version` of tab `i`'s text, on screen, keeping what carries over
+    /// (the table's sort, the preview's scroll position and images, the last valid picture).
+    fn install(&mut self, i: usize, version: u64, fresh: Fresh) -> Task<Message> {
+        let rows = self.rows;
+        let tab = &mut self.tabs[i];
+        match fresh {
+            Fresh::Table(mut table) => {
+                table.set_sort(tab.table.as_ref().and_then(|t| t.sort));
+                tab.top = tab.top.min(table.len().saturating_sub(rows.min(table.len())));
+                tab.table = Some(table);
+                tab.table_version = version;
                 Task::none()
             }
-            Kind::Markdown | Kind::Html => {
-                if tab.preview.as_ref().is_some_and(|p| p.version == version) {
-                    return Task::none();
-                }
-                let (content, map, math) = preview::render(tab.kind, &tab.doc.text.to_string());
-                let (mut images, scroll, tops) = match tab.preview.take() {
-                    Some(p) => (p.images, p.scroll, p.tops),
+            Fresh::Svg(r) => {
+                let prev = tab.svg.take().and_then(|p| p.handle);
+                let (handle, error) = match r {
+                    Ok(h) => (Some(h), None),
+                    Err(e) => (prev, Some(e)),
+                };
+                tab.svg = Some(SvgPreview { handle, error, version });
+                Task::none()
+            }
+            Fresh::Preview(content, map, math, hashes) => {
+                let (mut images, scroll, measure) = match tab.preview.take() {
+                    Some(p) => (p.images, p.scroll, p.measure.into_inner().remap(&p.hashes, &hashes)),
                     None => Default::default(),
                 };
+                let measure = RefCell::new(measure);
                 let wanted: Vec<String> = content.images().iter().filter(|u| !images.contains_key(*u)).cloned().collect();
                 let doc_path = tab.doc.path.clone().unwrap_or_default();
                 let (id, local) = (tab.id, tab.local);
                 for url in &wanted {
                     images.insert(url.clone(), None);
                 }
-                tab.preview = Some(Preview { content, math, version, images, map, tops, scroll });
+                tab.preview = Some(Preview { content, math, version, images, map, measure, hashes, scroll });
                 let mut tasks = Vec::new();
                 for url in wanted {
                     let Target::File(path) = preview::resolve(&doc_path, &url) else { continue };
@@ -739,21 +1024,16 @@ impl App {
                 }
                 Task::batch(tasks)
             }
-            Kind::Svg => {
-                if tab.svg.as_ref().is_some_and(|p| p.version == version) {
-                    return Task::none();
-                }
-                let source = tab.doc.text.to_string();
-                let prev = tab.svg.take().and_then(|p| p.handle);
-                let (handle, error) = match usvg::Tree::from_str(&source, &usvg::Options::default()) {
-                    Ok(_) => (Some(svg::Handle::from_memory(source.into_bytes())), None),
-                    Err(e) => (prev, Some(e.to_string())),
-                };
-                tab.svg = Some(SvgPreview { handle, error, version });
-                Task::none()
-            }
-            _ => Task::none(),
         }
+    }
+
+    /// Tests: typing paused, and the render `on_derive_due` starts has arrived (made here).
+    #[cfg(test)]
+    pub(super) fn settle_derived(&mut self) {
+        let Some(t) = self.tabs.get(self.active) else { return };
+        let (id, version) = (t.id, t.doc.version());
+        let fresh = build(t.kind, &t.doc.text.to_string(), t.csv_delimiter());
+        let _ = self.on_derived(id, Built { version, fresh: Arc::new(Mutex::new(fresh)) });
     }
 
     pub(super) fn preview_image(&mut self, tab: u64, url: String, data: Vec<u8>) {
@@ -919,7 +1199,7 @@ impl App {
             let (mut marks, tag) = self.ai_follow_view(tab.id);
             let (errors, notes) = self.compile_marks(tab);
             marks.extend(errors);
-            marks.extend(self.search_marks(tab));
+            marks.extend_from_slice(self.search_marks(tab));
             EditorView::new(&tab.doc, th, tab.top, tab.left, self.face, Message::View)
                 .marks(marks)
                 .tag(tag)
@@ -990,6 +1270,7 @@ impl App {
                 ZoomZone::new(Zone::Preview, TableView::new(table, th, tab.top, tab.left, face, Message::Table)).into()
             }
             (_, Some(p)) => {
+                let t0 = std::time::Instant::now();
                 let mut style = markdown::Style::from_palette(iced::Theme::Dark.palette());
                 style.link_color = th.accent;
                 style.inline_code_color = th.scope("string");
@@ -1006,8 +1287,32 @@ impl App {
                     math: &p.math,
                     color: th.foreground,
                 };
-                let (content, shapes) = laid_out(p.content.items(), &p.map.places, settings, &viewer);
-                let body: Element<'a, Message> = Probe { content, tops: &p.tops, shapes }.into();
+                let items = p.content.items();
+                let fit = Fit {
+                    zoom: z.to_bits(),
+                    font_size: self.face.size.to_bits(),
+                    images: p.images.values().filter(|i| i.is_some()).count(),
+                };
+                let range = window(&p.measure.borrow(), fit, &p.map.places, p.scroll);
+                let body: Element<'a, Message> = match range {
+                    // Only the blocks near the scroll window, with the room the others took.
+                    Some(r) => {
+                        let m = p.measure.borrow();
+                        let s = settings.spacing.0;
+                        let above = m.tops[r.start];
+                        let below = m.tops.get(r.end).map_or(0.0, |&t| m.height - t + s);
+                        drop(m);
+                        let (content, shapes) = laid_out(items, &p.map.places, r.clone(), settings, &viewer);
+                        let content = column![space().height(above), content, space().height(below)].into();
+                        let remeasure = Message::PreviewRemeasure;
+                        Probe { content, measure: &p.measure, shapes, full: None, range: r, spacing: s, remeasure }.into()
+                    }
+                    None => {
+                        let (content, shapes) = laid_out(items, &p.map.places, 0..items.len(), settings, &viewer);
+                        let remeasure = Message::PreviewRemeasure;
+                        Probe { content, measure: &p.measure, shapes, full: Some(fit), range: 0..0, spacing: 0.0, remeasure }.into()
+                    }
+                };
                 let fg = th.foreground;
                 let pane = scrollable(
                     container(body)
@@ -1020,6 +1325,7 @@ impl App {
                 .style(crate::theme::scrollbar)
                 .width(Length::Fill)
                 .height(Length::Fill);
+                crate::timing::report("view", "preview", t0.elapsed(), nib_proto::timing::SLOW_UI);
                 row![
                     container(editor()).width(Length::FillPortion(1)),
                     self.vrule(),
@@ -1069,6 +1375,49 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_blocks_near_the_scroll_window_are_built() {
+        let fit = Fit { zoom: 0, font_size: 0, images: 0 };
+        // 100 blocks, 50 px apart; a 200 px pane.
+        let m = Measure { tops: (0..100).map(|i| i as f32 * 50.0).collect(), height: 5000.0, width: 400.0, fit: Some(fit), ..Default::default() };
+        let at = |y: f32| PreviewScroll { y: y + PREVIEW_PAD, view_h: 200.0, content_h: 5000.0, synced_top: None };
+        // A screen above and below what shows: 1000..1200 shown, 800..1400 built.
+        assert_eq!(window(&m, fit, &[], at(1000.0)), Some(16..28));
+        assert_eq!(window(&m, fit, &[], at(0.0)), Some(0..8));
+        // Everything in reach: build it all. Not measured for this version, or at this width: likewise.
+        assert_eq!(window(&Measure { tops: vec![0.0, 50.0], height: 100.0, ..Default::default() }, fit, &[], at(0.0)), None);
+        assert_eq!(window(&m, Fit { zoom: 4, ..fit }, &[], at(1000.0)), None);
+        assert_eq!(window(&Measure { stale: true, ..m.clone() }, fit, &[], at(1000.0)), None);
+        // Blocks an edit changed are built too, if near; far off, everything is measured again.
+        assert_eq!(window(&Measure { pending: Some(30..32), ..m.clone() }, fit, &[], at(1000.0)), Some(16..32));
+        assert_eq!(window(&Measure { pending: Some(95..96), ..m.clone() }, fit, &[], at(0.0)), None);
+        // A row of side-by-side blocks is never split.
+        let mut places = vec![Place::Flow; 100];
+        for (i, p) in places.iter_mut().enumerate().take(30).skip(10) {
+            *p = Place::Cell { row: 0, col: i % 2 };
+        }
+        assert_eq!(window(&m, fit, &places, at(1000.0)), Some(10..30));
+    }
+
+    #[test]
+    fn an_edit_keeps_the_heights_of_the_blocks_it_did_not_touch() {
+        let fit = Fit { zoom: 0, font_size: 0, images: 0 };
+        let m = Measure { tops: vec![0.0, 50.0, 100.0, 150.0], height: 200.0, width: 400.0, fit: Some(fit), ..Default::default() };
+        // Block 1 edited: its top is a guess, it and the next are pending.
+        let r = m.clone().remap(&[1, 2, 3, 4], &[1, 9, 3, 4]);
+        assert_eq!((r.tops, r.pending), (vec![0.0, 50.0, 100.0, 150.0], Some(1..3)));
+        // A block added after block 1: the new one goes in the gap, what follows keeps its tops.
+        let r = m.clone().remap(&[1, 2, 3, 4], &[1, 2, 7, 3, 4]);
+        assert_eq!((r.tops, r.pending), (vec![0.0, 50.0, 100.0, 100.0, 150.0], Some(2..4)));
+        // The last block removed.
+        let r = m.clone().remap(&[1, 2, 3, 4], &[1, 2, 3]);
+        assert_eq!((r.tops, r.pending), (vec![0.0, 50.0, 100.0], Some(2..3)));
+        // Never measured, or too much changed: measure it all again.
+        assert!(Measure::default().remap(&[1], &[2]).fit.is_none());
+        let many: Vec<u64> = (100..200).collect();
+        assert!(m.remap(&[1, 2, 3, 4], &many).fit.is_none());
+    }
 
     #[test]
     fn a_picture_gives_its_pixels_to_copy() {

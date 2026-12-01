@@ -97,6 +97,12 @@ pub enum Message {
     /// A block of the Markdown / HTML preview was clicked: the char offset it comes from.
     PreviewClick(usize),
     PreviewScrolled(iced::widget::scrollable::Viewport),
+    /// The preview was laid out at a width it wasn't measured at: build all of it once more.
+    PreviewRemeasure,
+    /// Typing in tab `.0` paused at document version `.1`: time to render its rendered view.
+    DeriveDue(u64, u64),
+    /// Tab `.0`'s rendered view, made off the UI thread.
+    Derived(u64, viewers::Built),
     /// Redraw: an animation is playing.
     Tick,
     /// Time to ask the daemon about git again (for `App::epoch`).
@@ -249,6 +255,8 @@ pub struct Tab {
     table: Option<Table>,
     /// `Document::version` that `table` was parsed from.
     table_version: u64,
+    /// The version a debounced render of the rendered view was last asked for (`DeriveDue`).
+    derive_due: Option<u64>,
     preview: Option<viewers::Preview>,
     svg: Option<viewers::SvgPreview>,
     /// `Document::version` last sent to the language server (`DocSync`).
@@ -1016,6 +1024,9 @@ impl App {
                 self.on_preview_scrolled(v);
                 Task::none()
             }
+            Message::PreviewRemeasure => Task::none(),
+            Message::DeriveDue(id, version) => self.on_derive_due(id, version),
+            Message::Derived(id, built) => self.on_derived(id, built),
             Message::Tick => Task::batch([self.media_tick(), self.ai_follow_tick()]),
             Message::GitPoll(epoch) if epoch == self.epoch => self.git_refresh(),
             // A poll from before a switch or root change: the new Hello starts its own.
@@ -3478,12 +3489,23 @@ mod tests {
             let _ = a.update(Message::Control(Command::TogglePreview));
             let version = |a: &App| a.tab().unwrap().preview.as_ref().map(|p| p.version);
             let v0 = version(&a).expect("preview opens");
-            // Still an editor: typing changes the text and the preview is re-rendered at once.
+            // Still an editor: typing changes the text; the preview on screen stays until typing
+            // pauses, then is made again off the UI thread.
             assert!(a.editing());
             type_str(&mut a, typed);
             assert!(a.doc().unwrap().is_modified());
-            assert!(version(&a).unwrap() > v0, "{name}");
+            assert_eq!(version(&a), Some(v0), "{name}");
+            let id = a.tab().unwrap().id;
+            let stale = a.doc().unwrap().version() - 1;
+            let _ = a.update(Message::DeriveDue(id, stale));
+            assert_eq!(version(&a), Some(v0), "a pause at an older version renders nothing");
+            a.settle_derived();
             assert_eq!(version(&a), Some(a.doc().unwrap().version()));
+            // Toggled off, edited, toggled on: brought up to date at once.
+            let _ = a.update(Message::Control(Command::TogglePreview));
+            type_str(&mut a, "x");
+            let _ = a.update(Message::Control(Command::TogglePreview));
+            assert_eq!(version(&a), Some(a.doc().unwrap().version()), "{name}");
             let _ = a.update(Message::Control(Command::TogglePreview));
             assert!(!a.tab().unwrap().rendered);
         }
@@ -3508,11 +3530,13 @@ mod tests {
         let good = p.handle.clone();
         // Mid-edit the text doesn't parse: the last good picture stays, with the reason.
         type_str(&mut a, "<");
+        a.settle_derived();
         let p = a.tab().unwrap().svg.as_ref().unwrap();
         assert_eq!(p.version, a.doc().unwrap().version());
         assert!(p.error.is_some());
         assert_eq!(p.handle, good);
         tap(&mut a, "backspace");
+        a.settle_derived();
         assert!(a.tab().unwrap().svg.as_ref().unwrap().error.is_none());
         // Back to plain source and again.
         let _ = a.update(Message::Control(Command::TogglePreview));
