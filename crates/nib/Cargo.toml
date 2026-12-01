@@ -14,6 +14,8 @@ path = "src/main.rs"
 nib-proto.workspace = true
 nib-editor.workspace = true
 nib-syntax.workspace = true
+# Word / PDF documents: a .docx tab's text, the comments beside it and beside a PDF.
+nib-doc.workspace = true
 helix-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -70,3 +72,7 @@ embed-resource = "3.0.12"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
 # The app's name in the menu bar, the Dock and Cmd-Tab (`name_the_app` in main.rs): NSProcessInfo.
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSProcessInfo", "NSString"] }
+
+[dev-dependencies]
+# A .docx made in a test (app/review.rs). The version nib-doc reads them with.
+zip = { version = "2", default-features = false, features = ["deflate"] }

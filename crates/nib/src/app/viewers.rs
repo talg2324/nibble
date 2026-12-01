@@ -720,6 +720,7 @@ impl Tab {
             out: None,
             diff: false,
             web: None,
+            review: None,
             transient: None,
         }
     }
@@ -1197,9 +1198,17 @@ impl App {
         }
         if let Some(m) = &tab.media {
             if let Some(v) = m.pdf() {
-                return ZoomZone::new(Zone::Pdf, v.view(th).map(Message::Pdf)).into();
+                let pane: Element<'a, Message> = ZoomZone::new(Zone::Pdf, v.view(th).map(Message::Pdf)).into();
+                return self.with_comments(tab, pane);
             }
             return m.view(th, Message::MediaClick);
+        }
+        if tab.kind == Kind::Docx {
+            let (mut marks, tag) = self.ai_follow_view(tab.id);
+            marks.extend(self.review_marks(tab));
+            marks.extend_from_slice(self.search_marks(tab));
+            let ed: Element<'a, Message> = EditorView::new(&tab.doc, th, tab.top, tab.left, self.face, Message::View).marks(marks).tag(tag).into();
+            return self.with_comments(tab, ed);
         }
         let editor = || -> Element<'a, Message> {
             let (mut marks, tag) = self.ai_follow_view(tab.id);
@@ -1344,6 +1353,14 @@ impl App {
         }
     }
 
+    /// `pane`, with the document's comments beside it when they are shown.
+    fn with_comments<'a>(&'a self, tab: &'a Tab, pane: Element<'a, Message>) -> Element<'a, Message> {
+        match self.review_sidebar(tab) {
+            Some(side) => row![container(pane).width(Length::Fill), self.vrule(), side].into(),
+            None => pane,
+        }
+    }
+
     /// The button at the right of the tab bar that switches the active tab's rendered view.
     pub(super) fn preview_button(&self) -> Option<Element<'_, Message>> {
         let th = &self.theme;
@@ -1366,6 +1383,11 @@ impl App {
             if !v.doc.outline.is_empty() {
                 pills = pills.push(pill("Outline", v.outline_open, Message::Control(Command::TogglePreview)));
             }
+            pills = pills.extend(self.review_pills(&pill));
+            return Some(container(pills).padding([0, 8]).into());
+        }
+        if self.tab().is_some_and(|t| t.kind == Kind::Docx) {
+            let pills = row![].spacing(6).extend(self.review_pills(&pill));
             return Some(container(pills).padding([0, 8]).into());
         }
         let tab = self.tab().filter(|t| t.has_preview())?;

@@ -635,7 +635,7 @@ impl App {
                         Tint::Added(a) if a > 0.0 => (Color { a: 0.32 * a, ..ADDED }, false),
                         Tint::Added(_) => return None,
                     };
-                    Some(Mark { from, to, color, rows })
+                    Some(Mark { from, to, color, rows, strike: false })
                 })
                 .collect()
         });

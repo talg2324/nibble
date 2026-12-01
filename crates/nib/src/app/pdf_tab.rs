@@ -35,15 +35,22 @@ impl App {
     /// A PDF file arrived: show the tab now, parse in the background.
     pub(super) fn open_pdf(&mut self, path: String, data: Vec<u8>, new_tab: bool) -> Task<Message> {
         let id = self.put_media(PathBuf::from(path), Media::Loading, new_tab);
-        Task::perform(async move { pdf::load(data).map(Arc::new) }, move |r| Message::Pdf(Msg::Loaded(id, r)))
+        // Its comments and changes, read on their own (`review.rs`).
+        let review = super::review::load(id, nib_doc::Format::Pdf, data.clone());
+        Task::batch([Task::perform(async move { pdf::load(data).map(Arc::new) }, move |r| Message::Pdf(Msg::Loaded(id, r))), review])
+    }
+
+    /// Scroll the active PDF tab to page `page` (0-based), `y` points from its top.
+    pub(super) fn pdf_go_to(&mut self, page: usize, y: Option<f32>) -> Task<Message> {
+        self.pdf_view().map(|v| v.go_to(page, y)).map_or_else(Task::none, scroll)
     }
 
     /// The PDF of tab `tab` changed on disk: parse the new one; the old pages stay until it's ready.
     pub(super) fn reload_pdf(&mut self, tab: u64, data: Vec<u8>) -> Task<Message> {
-        if !self.tabs.iter().any(|t| t.id == tab) {
-            return Task::none();
-        }
-        Task::perform(async move { pdf::load(data).map(Arc::new) }, move |r| Message::Pdf(Msg::Loaded(tab, r)))
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab) else { return Task::none() };
+        // A PDF file's own tab: its comments again too.
+        let review = if t.media.is_some() { super::review::load(tab, nib_doc::Format::Pdf, data.clone()) } else { Task::none() };
+        Task::batch([Task::perform(async move { pdf::load(data).map(Arc::new) }, move |r| Message::Pdf(Msg::Loaded(tab, r))), review])
     }
 
     pub(super) fn on_pdf(&mut self, msg: Msg) -> Task<Message> {

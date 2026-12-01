@@ -68,6 +68,8 @@ pub struct Mark {
     pub color: Color,
     /// Tint the whole rows it touches, edge to edge (lines being read), not just the characters.
     pub rows: bool,
+    /// A line through the text too (deleted text).
+    pub strike: bool,
 }
 
 /// Code font: family, size in px, line height as a multiple of size.
@@ -546,6 +548,10 @@ where
                 };
                 if let Some(r) = rect {
                     quad(renderer, r, m.color);
+                    if m.strike {
+                        let line = Rectangle { x: r.x, y: r.y + r.height * 0.55, width: r.width, height: 1.0 };
+                        quad(renderer, line, Color { a: 0.9, ..m.color });
+                    }
                 }
             }
 

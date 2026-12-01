@@ -1,4 +1,4 @@
-//! What the agents' commands (`nib-mail`, `nib-work`, `nib-review`, `nib-app`, `nib-web`, each
+//! What the agents' commands (`nib-mail`, `nib-work`, `nib-review`, `nib-app`, `nib-web`, `nib-doc`, each
 //! `nibd TOOL …`) do alike around their own work: the help, and how an answer is printed.
 
 use std::path::PathBuf;

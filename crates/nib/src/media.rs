@@ -33,6 +33,8 @@ pub enum Kind {
     Image,
     Video,
     Pdf,
+    /// A Word document: shown as its text, read-only (`app/review.rs`).
+    Docx,
 }
 
 impl Kind {
@@ -45,6 +47,7 @@ impl Kind {
             "svg" => Kind::Svg,
             "png" | "apng" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "tif" | "tiff" | "webp" | "bmp" => Kind::Image,
             "pdf" => Kind::Pdf,
+            "docx" | "docm" | "dotx" => Kind::Docx,
             "mp4" | "m4v" | "mov" | "avi" | "mkv" | "webm" | "wmv" | "flv" | "mpg" | "mpeg" | "ogv" | "3gp" => Kind::Video,
             _ => Kind::Text,
         }

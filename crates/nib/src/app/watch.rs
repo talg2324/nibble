@@ -48,16 +48,18 @@ impl App {
             .tabs
             .iter()
             .filter(|t| !t.local && t.doc.path.as_deref() == Some(Path::new(&path)))
-            .map(|t| (t.id, t.media.is_some(), t.kind == Kind::Pdf, t.doc.is_modified(), t.doc.disk_mtime_ns))
+            .map(|t| (t.id, t.media.is_some(), t.kind == Kind::Pdf, t.kind == Kind::Docx, t.doc.is_modified(), t.doc.disk_mtime_ns))
             .collect();
         let mut tasks = vec![self.compile_file_changed(&path)];
-        for (tab, media, pdf, modified, known) in tabs {
+        for (tab, media, pdf, docx, modified, known) in tabs {
             match mtime_ns {
                 None => tasks.push(self.flash_warn(format!("{name} was deleted on disk; saving writes it again"))),
                 // Already what the tab holds (its own save, or an agent's edit already read).
                 Some(m) if known == Some(m) => {}
                 // A rebuilt PDF (LaTeX, a report): parsed again, where it was being read.
                 Some(_) if pdf => tasks.push(self.request(Request::ReadFile { path: path.clone() }, Pending::ReloadPdf { tab })),
+                // A Word document (an agent answered its comments): read again, its view kept.
+                Some(_) if docx => tasks.push(self.request(Request::ReadFile { path: path.clone() }, Pending::ReloadDocx { tab })),
                 Some(_) if media => tasks.push(self.request(Request::ReadFile { path: path.clone() }, Pending::ReloadMedia { tab })),
                 Some(_) if modified => tasks.push(self.flash_warn(format!(
                     "{name} changed on disk; your unsaved edits are kept, saving will ask before overwriting"

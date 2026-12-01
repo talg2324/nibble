@@ -1,0 +1,16 @@
+[package]
+name = "nib-doc"
+description = "Word (.docx) and PDF documents for review: text by line, comments, tracked changes; replies, resolve, accept/reject"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# The XML parts of a .docx, read and re-written byte for byte where untouched.
+quick-xml = "0.42"
+# A .docx is a zip: deflate only, the pure-Rust backend.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# PDF: objects (annotations) and page text. The version the window renders PDFs with.
+hayro-interpret = "0.9"

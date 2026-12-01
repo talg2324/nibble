@@ -92,6 +92,8 @@ commands! {
     FontSmaller     => "font_smaller",      "View",      "Smaller font";
     FontReset       => "font_reset",        "View",      "Font back to the default size (a preview or page: back to 100%)";
     TogglePreview   => "toggle_preview",    "View",      "Preview (Markdown, HTML) / table or text (CSV)";
+    ToggleComments  => "toggle_comments",   "View",      "Comments beside a Word or PDF document: show / hide";
+    DocView         => "doc_view",          "View",      "Word document: its changes marked / accepted / as it was before them";
     ToggleTerminal  => "toggle_terminal",   "Panels",    "Terminals: open one, or show / hide them (hold it with H: hide / show terminals, B: toolbar)";
     NewTerminal     => "new_terminal",      "Panels",    "Another terminal";
     ToggleApps      => "toggle_apps",       "Panels",    "Apps panel: this project's apps (open, stop, register)";

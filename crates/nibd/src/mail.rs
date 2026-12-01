@@ -166,12 +166,13 @@ fn write_launchers(bin: &Path, exe: &Path) -> std::io::Result<()> {
     let sh_exe = if cfg!(windows) { exe.replace('\\', "/") } else { exe.clone() };
     // `nib-work` (see `work`) is the same binary's other command for agents; `nib-app` (see
     // `serve`) registers, starts and stops the project's apps; `nib-web` (see `web`) reads and operates
-    // a page of them in the window's web tab.
+    // a page of them in the window's web tab; `nib-doc` (see `doc`) reads and answers a Word or
+    // PDF document a reviewer sent back.
     // `nib-app` was `nib-serve` before apps (v0.3): the old one goes rather than fail.
     for old in ["nib-serve", "nib-serve.cmd"] {
         let _ = fs::remove_file(bin.join(old));
     }
-    for (name, sub) in [("nib-mail", "mail"), ("nib-work", "work"), ("nib-review", "review"), ("nib-app", "app"), ("nib-web", "web")] {
+    for (name, sub) in [("nib-mail", "mail"), ("nib-work", "work"), ("nib-review", "review"), ("nib-app", "app"), ("nib-web", "web"), ("nib-doc", "doc")] {
         let script = bin.join(name);
         fs::write(&script, format!("#!/bin/sh\nexec '{}' {sub} \"$@\"\n", sh_exe.replace('\'', "'\\''")))?;
         #[cfg(unix)]

@@ -522,6 +522,7 @@ impl App {
                     "rendered": t.rendered,
                 "web": t.web,
                     "pdf": t.media.as_ref().and_then(Media::pdf).map(crate::pdf::PdfView::state_json),
+                    "review": App::review_json(t),
                     "compile": t.out.as_ref().map(|o| json!({
                         "pdf": o.pdf,
                         "running": o.running,

@@ -15,6 +15,7 @@ mod panel;
 mod pdf_tab;
 mod peek;
 mod plan;
+mod review;
 mod search;
 mod apps;
 mod serve;
@@ -95,6 +96,8 @@ pub enum Message {
     /// The image was clicked: play / pause an animation.
     MediaClick,
     Pdf(crate::pdf::Msg),
+    /// A Word / PDF document's comments and changes (`review.rs`).
+    Review(review::Msg),
     PreviewLink(String),
     /// A block of the Markdown / HTML preview was clicked: the char offset it comes from.
     PreviewClick(usize),
@@ -175,6 +178,8 @@ enum Pending {
     ReloadMedia { tab: u64 },
     /// A PDF tab's file changed (`watch.rs`): parse it again.
     ReloadPdf { tab: u64 },
+    /// A Word document tab's file changed (`watch.rs`): read it again.
+    ReloadDocx { tab: u64 },
     /// An image referenced by a Markdown / HTML preview.
     PreviewImage { tab: u64, url: String },
     /// An image an agent's reply shows, for the chat with this key.
@@ -269,6 +274,8 @@ pub struct Tab {
     diff: bool,
     /// A web tab (`web.rs`), likewise: the page it shows.
     web: Option<u32>,
+    /// A Word document or a PDF as `nib_doc` reads it: its comments and changes (`review.rs`).
+    review: Option<review::Review>,
     /// Opened in passing (a file looked at from the tree, a jump): the next such open takes its
     /// place while it is untouched, and its name is in italics. The document version it opened
     /// at; an edit, or opening it in a tab of its own, keeps it.
@@ -415,6 +422,8 @@ fn app_wide(c: Command) -> bool {
                 | ToggleBeginnerMode
                 | ToggleFullscreen
                 | TogglePreview
+                | ToggleComments
+                | DocView
         )
 }
 
@@ -1016,6 +1025,7 @@ impl App {
                 Task::none()
             }
             Message::Pdf(m) => self.on_pdf(m),
+            Message::Review(m) => self.on_review(m),
             Message::MediaClick => {
                 self.focus = Focus::Main;
                 if let Some(m) = self.tab_mut().and_then(|t| t.media.as_mut()) {
@@ -1209,6 +1219,8 @@ impl App {
             (Pending::ReloadMedia { .. }, Err(_)) => Task::none(),
             (Pending::ReloadPdf { tab }, Ok(Response::File { data, .. })) => self.reload_pdf(tab, data),
             (Pending::ReloadPdf { .. }, Err(_)) => Task::none(),
+            (Pending::ReloadDocx { tab }, Ok(Response::File { data, mtime_ns, .. })) => self.reload_docx(tab, data, mtime_ns),
+            (Pending::ReloadDocx { .. }, Err(_)) => Task::none(),
             (Pending::Open { new_tab, .. }, Ok(Response::File { path, data, .. }))
                 if Kind::of(std::path::Path::new(&path)) == Kind::Image =>
             {
@@ -1218,6 +1230,11 @@ impl App {
                 if Kind::of(std::path::Path::new(&path)) == Kind::Pdf =>
             {
                 self.open_pdf(path, data, new_tab)
+            }
+            (Pending::Open { new_tab, .. }, Ok(Response::File { path, data, mtime_ns }))
+                if Kind::of(std::path::Path::new(&path)) == Kind::Docx =>
+            {
+                self.open_docx(path, data, mtime_ns, new_tab)
             }
             (Pending::PreviewImage { tab, url }, Ok(Response::File { data, .. })) => {
                 self.preview_image(tab, url, data);
@@ -2012,6 +2029,7 @@ impl App {
                 return Task::none();
             }
             TogglePreview => return self.toggle_preview(),
+            ToggleComments | DocView => return self.review_command(c),
             Paste => return crate::clipboard::read().map(Message::Pasted),
             NavigateBack | NavigateForward => return self.navigate(c == NavigateForward),
             GoToDefinition | FindReferences | RenameSymbol | ChangeAllOccurrences if self.editing() => {

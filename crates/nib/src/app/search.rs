@@ -220,7 +220,7 @@ impl App {
         };
         let color = Color { a: 0.28, ..self.theme.warn };
         self.search.marks = match self.search.target {
-            Some(Target::Tab(_)) => hits.iter().map(|h| Mark { from: h.from, to: h.to, color, rows: false }).collect(),
+            Some(Target::Tab(_)) => hits.iter().map(|h| Mark { from: h.from, to: h.to, color, rows: false, strike: false }).collect(),
             _ => Vec::new(),
         };
         self.search.hits = hits;

@@ -296,7 +296,7 @@ impl App {
             let color = if e.warning { self.theme.warn } else { self.theme.diff_del };
             let from = text.line_to_char(line);
             let to = text.line_to_char((line + 1).min(text.len_lines())).max(from);
-            marks.push(Mark { from, to, color: Color { a: 0.035, ..color }, rows: true });
+            marks.push(Mark { from, to, color: Color { a: 0.035, ..color }, rows: true, strike: false });
             if !notes.iter().any(|(l, _, _): &(usize, String, Color)| *l == line) {
                 notes.push((line, e.message.clone(), color));
             }

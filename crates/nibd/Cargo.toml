@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 nib-proto.workspace = true
+# Word / PDF documents for `nib-doc` (doc.rs).
+nib-doc.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 portable-pty = "0.9"

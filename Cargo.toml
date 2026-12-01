@@ -12,6 +12,7 @@ publish = false
 nib-proto = { path = "crates/nib-proto" }
 nib-syntax = { path = "crates/nib-syntax" }
 nib-editor = { path = "crates/nib-editor" }
+nib-doc = { path = "crates/nib-doc" }
 
 # Editing core. Internal Helix crate: no API stability, pin to a release tag.
 helix-core = { git = "https://github.com/helix-editor/helix", tag = "25.07.1" }

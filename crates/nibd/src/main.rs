@@ -16,6 +16,7 @@ mod attach;
 mod cli;
 mod compile;
 mod diff;
+mod doc;
 mod exe;
 mod fs_ops;
 mod git;
@@ -55,7 +56,8 @@ Run by agents that nib started (each says more with --help):
        nibd work …        nib-work: an agent's branch, work tree and plan
        nibd review …      nib-review: the user's comments on an agent's work
        nibd app …         nib-app: the project's apps
-       nibd web …         nib-web: the page of the project's app in the web tab";
+       nibd web …         nib-web: the page of the project's app in the web tab
+       nibd doc …         nib-doc: a Word or PDF document's text, comments and changes";
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,6 +80,8 @@ fn main() -> anyhow::Result<()> {
         Some("app") => std::process::exit(serve::cli(&args[1..])),
         // And the page of the project's app in the window's web tab (see `web`).
         Some("web") => std::process::exit(web::cli(&args[1..])),
+        // And Word / PDF documents a reviewer sent back (see `doc`).
+        Some("doc") => std::process::exit(doc::cli(&args[1..])),
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
             return Ok(());
