@@ -95,7 +95,7 @@ pub fn name(agent: AiAgent, id: AiId) -> String {
     agent.mail_name(id)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -196,6 +196,9 @@ pub enum Report {
     StepDone(AiStepDone),
     /// The owner's plan or branch changed (`work`): read them again.
     Work,
+    /// The owner is an auto-reviewer: what it does to the review of the work it reviews
+    /// (`review::reviewer_edit`).
+    Review(crate::review::ReviewerOp),
     /// Its job is done (`nib-mail done`). Written as the `AiFinished` itself, with no tag, as it
     /// was before it was a report: last, so that it is tried only when no tag matched.
     #[serde(untagged)]
@@ -481,6 +484,9 @@ pub fn run_in(dir: &Path, me: &str, root: Option<&Path>, args: &[String]) -> (St
                 false => (show(&found), 0),
             }
         }
+        ["done", ..] if std::env::var("NIB_REVIEWS").is_ok_and(|r| !r.is_empty()) => {
+            ("nib-mail done: you are an auto-reviewer: sign off with `nib-review approve`, or send your comments with `nib-review send`".to_string(), 1)
+        }
         ["done", opts @ ..] => {
             let mut f = AiFinished::default();
             let mut it = opts.iter();
@@ -519,7 +525,7 @@ pub fn run_in(dir: &Path, me: &str, root: Option<&Path>, args: &[String]) -> (St
             }
             let text = serde_json::to_string(&Report::Finished(f)).unwrap_or_default();
             match post_from(dir, me, &Letter { from: my_name, to: NIB.to_string(), text, at: now() }) {
-                Ok(()) => ("the user has your summary: they accept it (and end this session) or tell you what is left. Stop here and wait.".to_string(), 0),
+                Ok(()) => ("the user has your summary: they accept it (and end this session) or tell you what is left; with auto-review on, nib's reviewer reads your work first and its comments come to you as a review. Stop here and wait.".to_string(), 0),
                 Err(e) => (format!("nibd mail: {e}"), 1),
             }
         }

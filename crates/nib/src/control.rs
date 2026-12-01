@@ -466,6 +466,12 @@ Talk to a running nib window. Without -p/-s: $NIB_CONTROL if set, else the only 
                        (state.ai.efforts); taken when its session starts
   ai system-prompt TEXT  replace what the shown agent adds to its system prompt (empty: none)
   ai system            show the system prompt pane beside the steps
+  ai review            show the auto-review pane beside the steps
+  ai review level off|low|medium|high
+                       the shown agent's auto-review level (also what new agents start with)
+  ai review skip       skip the shown agent's review: the reviewer ends, the user is asked now
+  ai review show       show the shown agent's reviewer, or the agent the shown reviewer reviews
+  ai review prompt TEXT  the user's review prompt, [ai.review] prompt (empty: none)
   ai wpf [on|off]      worktree-per-feature: each agent's change on a branch of its own, landed
                        as one commit (state.ai.worktree_per_feature; no argument: flip it)
   wait [SECS]          until nothing is waiting on the daemon and no server is on its way to
@@ -673,6 +679,11 @@ fn ctl(args: &[String]) -> anyhow::Result<bool> {
         ["ai", "terminal"] => json!({ "cmd": "ai.side", "skills": false }),
         ["ai", "noside"] => json!({ "cmd": "ai.side", "off": true }),
         ["ai", "system" | "prompt"] => json!({ "cmd": "ai.side", "side": "system" }),
+        ["ai", "review"] => json!({ "cmd": "ai.side", "side": "auto-review" }),
+        ["ai", "review", "level", level] => json!({ "cmd": "ai.review", "do": "level", "level": level }),
+        ["ai", "review", "skip"] => json!({ "cmd": "ai.review", "do": "skip" }),
+        ["ai", "review", "show"] => json!({ "cmd": "ai.review", "do": "show" }),
+        ["ai", "review", "prompt", rest @ ..] => json!({ "cmd": "ai.review", "do": "prompt", "text": rest.join(" ") }),
         ["ai", "effort", level] => json!({ "cmd": "ai.effort", "level": level }),
         ["ai", "system-prompt", rest @ ..] => json!({ "cmd": "ai.prompt", "text": rest.join(" ") }),
         ["ai", "mode", mode] => json!({ "cmd": "ai.mode", "mode": mode }),

@@ -15,6 +15,9 @@ their next message), send review comments back, or not yet (they write to you ag
 nib-mail done --asked "WHAT YOU WERE ASKED" [--found "WHAT YOU FOUND OUT"] --did "WHAT YOU DID"
 ```
 
+- With **auto-review** on, nib's reviewer reads your work before the user is asked: its comments
+  come back to you as a review round (nib-work skill, "A review"); answer them and run
+  `nib-mail done` again.
 - **At most 100 words, all three parts together.** Over that, the command refuses: shorten and
   run it again.
 - `--asked`: the job in one sentence, as the user meant it, not their whole message.

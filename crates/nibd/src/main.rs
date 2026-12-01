@@ -350,14 +350,14 @@ impl State {
             let Some(lsp) = &mut self.lsp else { return Err(no_hello()) };
             return lsp.request(id, path, pos, op).map(|()| None);
         }
-        if let Request::AiOpen { replace, agent, model, tools, mode, resume, effort, prompt } = req {
+        if let Request::AiOpen { replace, agent, model, tools, mode, resume, effort, prompt, reviews } = req {
             let root = self.root()?;
             // Asks the assistant whether it is signed in first, which takes a moment.
             let (ai, tx) = (self.ai.clone(), self.tx.clone());
             let (scratch, nibdir) = (self.places.as_ref().map(|p| p.scratch.clone()), self.places.as_ref().map(|p| p.nibdir.clone()));
             let private = self.places.as_ref().and_then(|p| p.private.clone());
             return self.later(id, move || {
-                ai::open(&ai, replace, agent, model, ai::Tuning { effort, prompt }, tools, mode, resume.as_deref(), &root, ai::Dirs { scratch: scratch.as_deref(), nibdir: nibdir.as_deref(), private: private.as_deref() }, tx).map(|id| Response::AiOpened { id })
+                ai::open(&ai, replace, agent, model, ai::Tuning { effort, prompt, reviews }, tools, mode, resume.as_deref(), &root, ai::Dirs { scratch: scratch.as_deref(), nibdir: nibdir.as_deref(), private: private.as_deref() }, tx).map(|id| Response::AiOpened { id })
             });
         }
         if let Request::AiWarm { model, warm, gpu } = req {

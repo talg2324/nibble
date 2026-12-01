@@ -908,6 +908,14 @@ impl App {
                     return Some(Task::none());
                 }
                 Key::Char('c') => return Some(self.diff_comment(chord.shift)),
+                // ⇧O: the next open thread (o opens the line).
+                Key::Char('o') if chord.shift => {
+                    if !self.diff.review.comments.iter().any(|c| !c.resolved) {
+                        return Some(self.flash_info("no open threads"));
+                    }
+                    self.diff.jump(false, |r| matches!(r, Row::Talk { kind: Talk::Head, comment: Some(_), .. }));
+                    return Some(Task::none());
+                }
                 // What changed since the review was last sent, and back.
                 Key::Char('t') => {
                     let to = match self.diff.scope {
@@ -1171,13 +1179,21 @@ impl App {
             1 => "1 file".to_string(),
             n => format!("{n} files"),
         };
-        let totals = row![
+        // The review's threads, and how many are still open.
+        let threads = (agent_of(ui.scope).is_some() && !ui.review.comments.is_empty()).then(|| {
+            let (n, open) = (ui.review.comments.len(), ui.review.comments.iter().filter(|c| !c.resolved).count());
+            text(format!("{n} thread{} · {open} open", if n == 1 { "" } else { "s" })).size(12).color(if open > 0 { th.warn } else { th.diff_add })
+        });
+        let mut totals = row![
             text(files).size(12).color(dim),
             text(format!("+{adds}")).size(12).font(Font::MONOSPACE).color(th.diff_add),
             text(format!("−{dels}")).size(12).font(Font::MONOSPACE).color(th.diff_del),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if let Some(t) = threads {
+            totals = totals.push(t);
+        }
         // What can be done here first (review an agent's work, or commit your own), then how
         // to move about.
         let (land_key, keep_key, send_key) = if cfg!(target_os = "macos") { ("⌘↵", "⌥⌘↵", "⌘⇧↵") } else { ("ctrl+↵", "ctrl+alt+↵", "ctrl+⇧↵") };
@@ -1244,6 +1260,9 @@ impl App {
         .spacing(12);
         if ui.plan.is_some() {
             moves = moves.push(self.hint("⇧P", if ui.plan_hidden { "show plan" } else { "hide plan" }));
+        }
+        if agent_of(ui.scope).is_some() && ui.review.comments.iter().any(|c| !c.resolved) {
+            moves = moves.push(self.hint("⇧O", "next open thread"));
         }
         // Whose pull request this is: the agent's branch and where it lands.
         let branch: Element<'_, Message> = match agent_of(ui.scope) {
@@ -1609,12 +1628,14 @@ impl View {
         };
         let lines = if placed && c.start_line > 0 && c.start_line != c.end_line { format!(" · lines {}–{}", c.start_line, c.end_line) } else { String::new() };
         let state = match (c.resolved, c.round, c.drifted) {
-            (true, ..) => " · resolved",
+            (true, ..) => "",
             (false, 0, _) => " · not sent yet",
             (false, _, true) => " · its lines changed",
             _ => "",
         };
-        let head = format!("{} · {}{place}{lines}{state}", c.id, c.author);
+        // How the thread stands, first (`diff_view` colours it): open, or accepted, and by whom.
+        let stands = if c.resolved { format!("accepted by {}", if c.resolved_by.is_empty() { "user" } else { c.resolved_by.as_str() }) } else { "open".to_string() };
+        let head = format!("{stands} · {} · {}{place}{lines}{state}", c.id, c.author);
         if c.resolved {
             let first = c.body.lines().next().unwrap_or("");
             push(Talk::Settled, format!("{head} · {}", first.chars().take(width.saturating_sub(head.chars().count() + 3).max(8)).collect::<String>()));
@@ -2011,9 +2032,9 @@ mod tests {
             Row::Talk { comment, kind, text, .. } => (comment.clone().unwrap_or_default(), *kind, text.clone()),
             r => panic!("row {i}: {r:?}"),
         };
-        assert_eq!(talk(&a, 0), ("c2".to_string(), Talk::Head, "c2 · user · gone.rs:3".to_string()));
+        assert_eq!(talk(&a, 0), ("c2".to_string(), Talk::Head, "open · c2 · user · gone.rs:3".to_string()));
         // c2: head, body, a gap; a.rs: header, hunk, one, −two, +2, then c1.
-        assert_eq!(talk(&a, 8), ("c1".to_string(), Talk::Head, "c1 · user · lines 10–11 · not sent yet".to_string()));
+        assert_eq!(talk(&a, 8), ("c1".to_string(), Talk::Head, "open · c1 · user · lines 10–11 · not sent yet".to_string()));
         assert_eq!(talk(&a, 9).2, "why j");
         assert_eq!(a.diff_json()["review"]["comments"][0]["id"], "c1");
         // On the comment: r answers it, x resolves it, backspace takes back one not sent yet.
@@ -2026,8 +2047,9 @@ mod tests {
         key(&mut a, "backspace");
         assert_eq!(reviews(&a), 3);
         // Resolved, it is one dim row.
-        let _ = a.on_diff_review(3, Ok(Response::Review(Review { round: 1, since: true, comments: vec![ReviewComment { resolved: true, round: 1, ..c1 }] })));
+        let _ = a.on_diff_review(3, Ok(Response::Review(Review { round: 1, since: true, comments: vec![ReviewComment { resolved: true, resolved_by: "reviewer".into(), round: 1, ..c1 }] })));
         assert_eq!(talk(&a, 5).1, Talk::Settled);
+        assert!(talk(&a, 5).2.starts_with("accepted by reviewer · c1 · user"), "{:?}", talk(&a, 5));
         // Sent: the agent is told; then `t` shows what changed since, the review still there.
         key(&mut a, send);
         assert_eq!(reviews(&a), 4);
@@ -2104,7 +2126,7 @@ mod tests {
 
         // The pane put away: the comment shows above the files instead, and back.
         key(&mut a, "shift+p");
-        assert!(a.diff.rows.iter().any(|r| matches!(r, Row::Talk { text, .. } if text == "c1 · user · on the plan, lines 5–6")), "{:?}", a.diff.rows);
+        assert!(a.diff.rows.iter().any(|r| matches!(r, Row::Talk { text, .. } if text == "open · c1 · user · on the plan, lines 5–6")), "{:?}", a.diff.rows);
         key(&mut a, "tab");
         assert_eq!(a.diff.plan.as_ref().unwrap().plan.sel, None, "hidden, it takes no keys");
         key(&mut a, "shift+p");

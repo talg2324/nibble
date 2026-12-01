@@ -108,6 +108,101 @@ pub struct AiConfig {
     /// project folder and nothing is committed for them. The WPF switch in the agents tab.
     #[serde(default = "yes")]
     pub worktree_per_feature: bool,
+    /// `[ai.review]`: auto-review.
+    #[serde(default)]
+    pub review: ReviewConfig,
+}
+
+/// `[ai.review]`: auto-review. When an agent on its own branch says its job is done, a
+/// reviewer agent reads its plan and its changes first, comments, and goes back and forth with
+/// it until it signs off; only then is the user asked to accept the work.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewConfig {
+    /// `off`, `low`, `medium` or `high`: what new agents start with.
+    #[serde(default = "default_review_level")]
+    pub level: String,
+    /// What the user wants a reviewer to look for: added to every level's prompt.
+    pub prompt: Option<String>,
+    /// The reviewer's assistant (`claude`, `codex`, …); unset: the reviewed agent's.
+    pub agent: Option<String>,
+    /// The reviewer's model; unset: the reviewed agent's when it is the same assistant, else
+    /// that assistant's own.
+    pub model: Option<String>,
+    /// The reviewer's thinking level; unset: the reviewed agent's.
+    pub effort: Option<String>,
+    /// `[ai.review.levels.<level>]`: the user's own prompt and round limit for a level, in place
+    /// of nib's (`REVIEW_LEVELS`).
+    #[serde(default)]
+    pub levels: std::collections::BTreeMap<String, ReviewLevel>,
+}
+
+/// `[ai.review.levels.<level>]`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewLevel {
+    /// In place of nib's prompt for this level.
+    pub prompt: Option<String>,
+    /// How many rounds the reviewer may send before the user is asked anyway.
+    pub rounds: Option<u32>,
+}
+
+fn default_review_level() -> String {
+    "medium".to_string()
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self { level: default_review_level(), prompt: None, agent: None, model: None, effort: None, levels: Default::default() }
+    }
+}
+
+/// The scrutiny levels, in order, `off` first.
+pub const REVIEW_LEVEL_NAMES: [&str; 4] = ["off", "low", "medium", "high"];
+
+/// nib's own prompt and round limit for each level but `off`: what a level means until the
+/// user says otherwise (`[ai.review.levels.<level>]`).
+pub const REVIEW_LEVELS: [(&str, &str, u32); 3] = [
+    (
+        "low",
+        "Scrutiny: low. Read the plan and the diff. Comment only on what is wrong: behaviour that \
+does not do what the task or the plan says, a bug you can point at, a step of the plan left out \
+or something done that the plan did not mention. Do not comment on style, naming or taste. \
+Sign off as soon as nothing like that is left.",
+        1,
+    ),
+    (
+        "medium",
+        "Scrutiny: medium. Read the plan and the diff, and run the project's build and the tests \
+that cover the change. Comment on what is wrong (behaviour against the task and the plan, bugs, \
+a broken build or test) and on what is missing: tests for the new behaviour, errors not handled, \
+needless complexity. Leave style and taste alone unless it hides a bug. Sign off when what is \
+left is a matter of taste.",
+        2,
+    ),
+    (
+        "high",
+        "Scrutiny: high. Read the plan and the diff, then the code around it. Build, run the tests, \
+and try the change itself the way a user would. Comment on correctness and missing tests, then \
+on design: does it fit how the codebase already does things, is something reused that exists, \
+are names and structure clear, is anything slow for no reason. Make a second pass over the whole \
+diff before you send. Sign off only when you would land it yourself.",
+        4,
+    ),
+];
+
+impl ReviewConfig {
+    /// The prompt for `level`: the user's, else nib's (`None`: `off`, or no such level).
+    pub fn level_prompt(&self, level: &str) -> Option<String> {
+        let own = self.levels.get(level).and_then(|l| l.prompt.clone()).filter(|p| !p.trim().is_empty());
+        own.or_else(|| REVIEW_LEVELS.iter().find(|(n, _, _)| *n == level).map(|(_, p, _)| p.to_string()))
+    }
+
+    /// How many rounds the reviewer may send at `level` before the user is asked anyway.
+    pub fn level_rounds(&self, level: &str) -> u32 {
+        let own = self.levels.get(level).and_then(|l| l.rounds);
+        own.or_else(|| REVIEW_LEVELS.iter().find(|(n, _, _)| *n == level).map(|(_, _, r)| *r)).unwrap_or(2).max(1)
+    }
 }
 
 fn yes() -> bool {
@@ -129,6 +224,7 @@ impl Default for AiConfig {
             prompt: None,
             image_zoom_delay: default_image_zoom_delay(),
             worktree_per_feature: true,
+            review: ReviewConfig::default(),
         }
     }
 }
@@ -815,6 +911,26 @@ impl Config {
         })
     }
 
+    /// Write `[ai.review] level` and `prompt` (`None` / the default: removed).
+    pub fn save_ai_review(level: &str, prompt: Option<&str>) -> anyhow::Result<PathBuf> {
+        Self::edit(|doc| {
+            let ai = table(doc, "ai");
+            if !ai.get("review").is_some_and(|i| i.is_table()) {
+                if level == default_review_level() && prompt.is_none() {
+                    return Ok(());
+                }
+                ai["review"] = toml_edit::Item::Table(toml_edit::Table::new());
+            }
+            let t = ai["review"].as_table_mut().expect("just ensured");
+            if level == default_review_level() { t.remove("level"); } else { t["level"] = toml_edit::value(level); }
+            match prompt {
+                Some(p) => t["prompt"] = toml_edit::value(p),
+                None => { t.remove("prompt"); }
+            }
+            Ok(())
+        })
+    }
+
     /// Write the thinking level and system prompt an agent last started with into `[ai]`
     /// (`None`: removed).
     pub fn save_ai_tuning(effort: Option<&str>, prompt: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -865,6 +981,7 @@ root = "~/code"
         let shipped: Config = toml::from_str(include_str!("../../../config/config.example.toml")).unwrap();
         assert!(shipped.profiles.is_empty(), "the example adds no connections");
         assert!(shipped.ai.worktree_per_feature && shipped.ai.pick_model, "defaults, untouched");
+        assert_eq!(shipped.ai.review, ReviewConfig::default(), "auto-review: medium, nib's prompts");
         let c: Config = toml::from_str(LIVED_IN).unwrap();
         assert_eq!(
             c.profiles["gpu"].target().unwrap(),

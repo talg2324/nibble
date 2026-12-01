@@ -208,6 +208,10 @@ pub enum Request {
         /// Added to the assistant's own system prompt for the whole session.
         #[serde(default)]
         prompt: Option<String>,
+        /// It is the auto-reviewer of this session's work: its `nib-review` acts on that
+        /// session's review, it may not use its edit tools, and `nib-mail done` is not for it.
+        #[serde(default)]
+        reviews: Option<AiId>,
     },
     /// This project's past conversations with agents, the latest first -> `AiHistory`.
     /// `query`: only the ones with this somewhere in them (asked, said, run, changed).
@@ -1221,6 +1225,18 @@ pub enum AiEvent {
     Finished(AiFinished),
     /// The agent recorded its plan or started its own branch (`nib-work`): how things stand.
     Work(AiWork),
+    /// An auto-reviewer (`AiOpen::reviews`) sent a round or signed off: on the reviewer's own
+    /// session.
+    Review(AiReview),
+}
+
+/// What an auto-reviewer did with the review of the work it reviews.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum AiReview {
+    /// It sent its open comments to the agent: what to say to the agent (round `round`).
+    Sent { round: u32, message: String, threads: u32, open: u32 },
+    /// It signed off on the work; `note`: what it said with that.
+    Approved { note: String, threads: u32, open: u32 },
 }
 
 /// An agent's organized work (`nib-work`): its plan, and the branch it works on in a work tree
@@ -1278,6 +1294,9 @@ pub struct ReviewComment {
     /// The round it was first sent in; 0: not sent yet.
     pub round: u32,
     pub resolved: bool,
+    /// Who resolved it (accepted the answer): `user` or `reviewer`; empty while open.
+    #[serde(default)]
+    pub resolved_by: String,
     /// Its lines changed and their text wasn't found again: the line numbers are a guess.
     pub drifted: bool,
     pub replies: Vec<ReviewReply>,

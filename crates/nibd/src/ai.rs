@@ -842,7 +842,7 @@ pub fn review_edit(sessions: &Shared, id: AiId, op: nib_proto::ReviewOp) -> Resu
         nib_proto::ReviewOp::Send => {
             // On its own branch: its work as it is now is kept, to compare the next round with.
             let snapshot = rec.as_ref().and_then(|r| diff::snapshot(&r.tree, &r.branch));
-            Some(review::send(&dir, &agent, snapshot)?)
+            Some(review::send(&dir, &agent, snapshot, review::USER)?)
         }
         op => {
             review::edit(&dir, &agent, op)?;
@@ -920,6 +920,8 @@ struct Meta {
     /// Its own scratch folder (`$NIB_SCRATCH` for it): the git work trees it makes there are
     /// removed when it ends (`close`).
     scratch: Option<PathBuf>,
+    /// It is an auto-reviewer: the mailbox id of the session whose work it reviews.
+    reviews: Option<String>,
 }
 
 /// What a session's reader thread tells the rest: that its turn ended, and which files it
@@ -1144,6 +1146,31 @@ fn post_office(sessions: std::sync::Weak<Mutex<Sessions>>) {
     }
 }
 
+/// What an auto-reviewer did (`nib-review`, `review::reviewer_run`): carried out on the
+/// review of the session it reviews, which is known from how it was opened (`Meta::reviews`),
+/// not from anything it says. The client hears of a round sent or a sign-off on the reviewer's
+/// session (`AiEvent::Review`), and that the review changed on the reviewed one.
+fn reviewer_letter(shared: &Shared, dir: &Path, from: &str, op: review::ReviewerOp) {
+    let found = {
+        let s = shared.lock().unwrap();
+        s.meta.iter().find(|(_, m)| m.id_name == from || m.name == from).and_then(|(id, m)| Some((*id, m.reviews.clone()?, m.tx.clone(), m.rec.clone())))
+    };
+    let Some((id, reviewed, tx, rec)) = found else { return };
+    // A round keeps the agent's work as it is now, to compare the next one with.
+    let snapshot = matches!(op, review::ReviewerOp::Send).then(|| work::record(dir, &reviewed)).flatten().and_then(|r| diff::snapshot(&r.tree, &r.branch));
+    match review::reviewer_edit(dir, &reviewed, op, snapshot) {
+        Ok(event) => {
+            mail::report(dir, &reviewed, &mail::Report::Work);
+            if let Some(r) = event {
+                let event = AiEvent::Review(r);
+                rec.lock().unwrap().event(&event);
+                let _ = tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id, event }));
+            }
+        }
+        Err(e) => log!("auto-review by {from}: {e}"),
+    }
+}
+
 /// Deliver one letter: into the recipient's inbox, and to both chats for the user to see. Only a
 /// letter to the recipient by name is said to it as a message: from another agent (it may be a
 /// question: an idle agent starts a turn for it), or nib's own note while it is working (its
@@ -1151,6 +1178,11 @@ fn post_office(sessions: std::sync::Weak<Mutex<Sessions>>) {
 /// and goes with the agent's next message, so it never interrupts or wakes anyone.
 /// Agents with no task get nothing.
 fn route(shared: &Shared, dir: &Path, letter: mail::Letter) {
+    if letter.to == mail::NIB {
+        if let Ok(mail::Report::Review(op)) = serde_json::from_str::<mail::Report>(&letter.text) {
+            return reviewer_letter(shared, dir, &letter.from, op);
+        }
+    }
     let mut later: Vec<(Arc<PerTurn>, String)> = Vec::new();
     {
         let mut s = shared.lock().unwrap();
@@ -1168,7 +1200,8 @@ fn route(shared: &Shared, dir: &Path, letter: mail::Letter) {
                     }
                     Some(AiEvent::Work(work::state(dir, &letter.from)))
                 }
-                Err(_) => None,
+                // Carried out before (`reviewer_letter`).
+                Ok(mail::Report::Review(_)) | Err(_) => None,
             };
             if let (Some((id, m)), Some(event)) = (s.meta.iter().find(|(_, m)| m.name == letter.from || m.id_name == letter.from), event) {
                 m.rec.lock().unwrap().event(&event);
@@ -1260,6 +1293,8 @@ pub struct Tuning {
     /// One of `AiAgent::efforts`; anything else is dropped.
     pub effort: Option<String>,
     pub prompt: Option<String>,
+    /// It is the auto-reviewer of this session's work (`AiOpen::reviews`).
+    pub reviews: Option<AiId>,
 }
 
 impl Tuning {
@@ -1268,6 +1303,7 @@ impl Tuning {
         Tuning {
             effort: self.effort.filter(|e| agent.efforts().contains(&e.as_str())),
             prompt: self.prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+            reviews: self.reviews,
         }
     }
 
@@ -1381,6 +1417,8 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
         let weak = Arc::downgrade(sessions);
         thread::spawn(move || post_office(weak));
     }
+    // The session whose work this one reviews (`AiOpen::reviews`).
+    let reviewed = tuning.reviews.and_then(|r| s.meta.get(&r)).map(|m| m.id_name.clone());
     // What the agent's commands see: nib's folders (the nib-artifacts skill), and the mailbox.
     let name = replace.and_then(|old| s.meta.get(&old)).map(|m| m.id_name.clone()).unwrap_or_else(|| mail::name(agent, id));
     let mut env: Vec<(&'static str, OsString)> = Vec::new();
@@ -1405,6 +1443,11 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
         }
         env.push(("NIB_MAILBOX", dir.as_os_str().to_os_string()));
         env.push(("NIB_AGENT", name.clone().into()));
+        // An auto-reviewer: whose work its `nib-review` is about (what it may change there is
+        // decided by the daemon, from `Meta::reviews`, not from this).
+        if let Some(r) = &reviewed {
+            env.push(("NIB_REVIEWS", r.into()));
+        }
         // What its `nib-app` and `nib-web` requests carry, so the daemon knows they are its.
         env.push((crate::tokens::VAR, crate::tokens::issue(&name).into()));
         env.push(("NIBD", me.into_os_string()));
@@ -1506,7 +1549,7 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
             });
             s.touched.entry(id).or_default().extend(edited);
         }
-        s.meta.insert(id, Meta { id_name: name, name: called, agent, model, task, mode, busy: watch.busy, tx, rec: watch.rec, scratch: own_scratch });
+        s.meta.insert(id, Meta { id_name: name, name: called, agent, model, task, mode, busy: watch.busy, tx, rec: watch.rec, scratch: own_scratch, reviews: reviewed });
     }
     if !carry.is_empty() {
         if let (Some(dir), Some(m)) = (&s.mail, s.meta.get(&id)) {
@@ -1624,6 +1667,8 @@ fn open_claude(exe: &Path, model: Option<&str>, tuning: &Tuning, tools: bool, mo
         // Not `nib-app set`: registering an app is a command nib keeps and the agent may run, so
         // it is asked about like any other command the agent would run.
         .args(if tools { vec!["--allowedTools", "Bash(nib-mail:*)", "Bash(nib-work:*)", "Bash(nib-review:*)", "Bash(nib-app list:*)", "Bash(nib-app open:*)", "Bash(nib-app up:*)", "Bash(nib-app down:*)", "Bash(nib-app restart:*)", "Bash(nib-app log:*)", "Bash(nib-app rm:*)", "Bash(nib-web:*)"] } else { vec![] })
+        // An auto-reviewer reads and runs checks; it changes no file with its edit tools.
+        .args(if tools && env.iter().any(|(k, _)| *k == "NIB_REVIEWS") { vec!["--disallowedTools", "Edit", "Write", "NotebookEdit", "MultiEdit"] } else { vec![] })
         // Where `nib-work start` puts an agent's own work tree: its commands may `cd` there.
         .args(work_trees(env).filter(|_| tools).map(|d| vec!["--add-dir".to_string(), d.to_string_lossy().into_owned()]).unwrap_or_default())
         // nib's own skills, as a plugin for this session (they show up as `nib:<name>`).
@@ -2932,8 +2977,10 @@ pub fn send(sessions: &Shared, id: AiId, text: &str, images: &[AiImage]) {
             }
         }
     }
-    if let (true, Some(me)) = (first, s.meta.get(&id)) {
-        let others: Vec<&Meta> = s.meta.iter().filter(|(other, m)| **other != id && !m.task.is_empty()).map(|(_, m)| m).collect();
+    // An auto-reviewer changes no file and finishes with `nib-review`: none of this is for it,
+    // and it is nobody's colleague.
+    if let (true, Some(me)) = (first, s.meta.get(&id).filter(|m| m.reviews.is_none())) {
+        let others: Vec<&Meta> = s.meta.iter().filter(|(other, m)| **other != id && !m.task.is_empty() && m.reviews.is_none()).map(|(_, m)| m).collect();
         if !others.is_empty() {
             let list: Vec<String> = others.iter().map(|m| format!("{} ({}): {}", m.name, if m.busy.load(Ordering::Relaxed) { "working" } else { "idle" }, m.task)).collect();
             let how = if s.wpf_off {
@@ -3378,7 +3425,7 @@ mod tests {
         let shared: Shared = Default::default();
         let (tx, _rx) = std::sync::mpsc::channel();
         let watch = Watch { sessions: Arc::downgrade(&shared), busy: Arc::new(AtomicBool::new(false)), rec: Arc::new(Mutex::new(history::Recorder::new(&root, AiAgent::Claude, None))) };
-        let meta = |id_name: &str, scratch: &Path| Meta { id_name: id_name.into(), name: id_name.into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: Some(scratch.to_path_buf()) };
+        let meta = |id_name: &str, scratch: &Path| Meta { id_name: id_name.into(), name: id_name.into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: Some(scratch.to_path_buf()), reviews: None };
         {
             let mut s = shared.lock().unwrap();
             s.root = Some(root.clone());
@@ -3424,7 +3471,7 @@ mod tests {
             let mut s = shared.lock().unwrap();
             s.root = Some(root.clone());
             s.mail = Some(mailbox.clone());
-            let m = Meta { id_name: "claude-1".into(), name: "add-sum".into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx, rec: watch.rec.clone(), scratch: None };
+            let m = Meta { id_name: "claude-1".into(), name: "add-sum".into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx, rec: watch.rec.clone(), scratch: None, reviews: None };
             s.meta.insert(1, m);
         }
         let letters = || mail::collect(&mailbox);
@@ -3498,7 +3545,7 @@ mod tests {
             let mut s = shared.lock().unwrap();
             s.root = Some(dir.clone());
             for id in [1, 2] {
-                let m = Meta { id_name: format!("claude-{id}"), name: format!("claude-{id}"), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: None };
+                let m = Meta { id_name: format!("claude-{id}"), name: format!("claude-{id}"), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: None, reviews: None };
                 s.meta.insert(id, m);
             }
         }
@@ -4025,7 +4072,7 @@ else:
         let p = Arc::new(PerTurn {
             agent: AiAgent::Codex, env: vec![("NIB_SCRATCH", dir.as_os_str().to_os_string())], watch,
             mail: Mutex::new(Vec::new()), tools: true, mode: Mutex::new(AiMode::Auto), exe: fake,
-            model: None, tuning: Tuning { effort: None, prompt: None }, prompt_file: None, plugin: None,
+            model: None, tuning: Tuning { effort: None, prompt: None, reviews: None }, prompt_file: None, plugin: None,
             root: dir.clone(), tx, id: 1, resume: Mutex::new(None), child: Mutex::new(None),
             codex_input: Mutex::new(None), codex_questions: Mutex::new(HashMap::new()),
             local: false, cost: Mutex::new(0.0), rollout: Mutex::new(None), carry: Mutex::new(None),

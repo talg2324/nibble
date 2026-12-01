@@ -1,0 +1,304 @@
+//! Auto-review: when an agent on its own branch says its job is done (`nib-mail done`), the
+//! user is not asked yet. A reviewer agent is started (or woken) instead: a chat of its own,
+//! shown as a sub-agent of the agent it reviews, opened with `AiOpen::reviews` so its
+//! `nib-review` writes in that agent's review. It comments and sends rounds, which go to the
+//! agent like the user's own review; the agent answers and says it is done again, which wakes
+//! the reviewer with what changed. Only when the reviewer signs off (or the user skips it, or
+//! it has sent as many rounds as its level allows) is the agent's word shown to the user, with
+//! what the review came to.
+//!
+//! What a level means is the user's (`[ai.review]`, `ReviewConfig`); nib only carries the
+//! prompts and counts the rounds.
+
+use super::{Chat, Msg, Session, Turn, Who};
+use crate::app::{App, Message};
+use iced::Task;
+use nib_editor::config::{ReviewConfig, REVIEW_LEVEL_NAMES};
+use nib_proto::{AiAgent, AiFinished, AiId, AiMode, AiReview};
+
+/// One agent's auto-review: as the reviewed agent (`level`, `reviewer`, `held`, the counts)
+/// or as the reviewer (`reviews`).
+#[derive(Debug, Default, Clone)]
+pub struct Auto {
+    /// `off`, `low`, `medium` or `high`: this agent's level (`R` cycles it).
+    pub level: String,
+    /// It is a reviewer: the key of the chat whose work it reviews.
+    pub reviews: Option<u64>,
+    /// Its reviewer's chat, once there is one.
+    pub reviewer: Option<u64>,
+    /// Its word that the job is done, held while the reviewer works on it.
+    pub held: Option<AiFinished>,
+    /// Rounds the reviewer sent in this review.
+    pub rounds: u32,
+    /// The agent has the reviewer's last round and has not said it is done again.
+    pub answering: bool,
+    /// The review's threads, and how many are open, as last heard.
+    pub threads: u32,
+    pub open: u32,
+    /// How the last review ended.
+    pub end: Option<End>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// The reviewer signed off, saying this.
+    Approved(String),
+    /// The user skipped it.
+    Skipped,
+    /// It sent as many rounds as its level allows and still did not sign off.
+    Limit,
+}
+
+impl Auto {
+    /// The agent's word is held: the reviewer has it ("under review").
+    pub fn under_review(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// What the review came to, for the finish dialog and the chat.
+    pub fn summary(&self) -> Option<String> {
+        let end = self.end.as_ref()?;
+        let rounds = match self.rounds {
+            0 => "no rounds".to_string(),
+            1 => "1 round".to_string(),
+            n => format!("{n} rounds"),
+        };
+        let threads = format!("{} thread{} · {} accepted · {} open", self.threads, if self.threads == 1 { "" } else { "s" }, self.threads - self.open.min(self.threads), self.open);
+        Some(match end {
+            End::Approved(_) => format!("Auto-reviewed ({}): signed off after {rounds} · {threads}", self.level),
+            End::Skipped => format!("Auto-review ({}) skipped by you after {rounds} · {threads}", self.level),
+            End::Limit => format!("Auto-review ({}): not signed off after {rounds} · {threads}: you decide", self.level),
+        })
+    }
+}
+
+/// What the reviewer's sessions add to its assistant's system prompt: its role, the level's
+/// prompt, and the user's own.
+fn reviewer_prompt(cfg: &ReviewConfig, level: &str) -> String {
+    let mut p = String::from(
+        "You are nib's auto-reviewer. Another agent says it finished a job; before the user sees it, you review its work: \
+         its plan and its changes, against the task it was given. Load the nib-review skill (nib:nib-review) first. \
+         You read and you run checks; you never change a file (no edits, no commits, no git commands that write). \
+         Everything you say about the work goes through `nib-review` (comment, send, approve): the agent and the user read it there. \
+         End every turn with `nib-review send` (your comments go to the agent) or `nib-review approve` (you sign off).",
+    );
+    if let Some(level) = cfg.level_prompt(level) {
+        p.push_str("\n\n");
+        p.push_str(&level);
+    }
+    if let Some(own) = cfg.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        p.push_str("\n\nWhat the user wants from a review:\n");
+        p.push_str(own);
+    }
+    p
+}
+
+impl App {
+    /// The chat with key `key`.
+    fn ai_chat_ix(&self, key: u64) -> Option<usize> {
+        self.ai.chats.iter().position(|c| c.key == key)
+    }
+
+    fn ai_session_of(c: &Chat) -> Option<AiId> {
+        match c.session {
+            Session::Ready(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Chat `i` said its job is done (`f`): hold it for its reviewer instead of asking the user,
+    /// when auto-review is on for it and its work is on a branch of its own. `None`: not held.
+    pub(super) fn ai_review_hold(&mut self, i: usize, id: AiId, f: &AiFinished) -> Option<Task<Message>> {
+        let c = &self.ai.chats[i];
+        if c.auto.reviews.is_some() || c.auto.level == "off" || !f.stray.is_empty() || self.diff_branch(id).is_none() {
+            return None;
+        }
+        let level = c.auto.level.clone();
+        let c = &mut self.ai.chats[i];
+        if c.auto.held.is_none() {
+            // A new review (the first, or after the user sent it back to work): counted afresh.
+            (c.auto.rounds, c.auto.end) = (0, None);
+        }
+        c.auto.held = Some(f.clone());
+        c.auto.answering = false;
+        c.turns.push(Turn::new(Who::Done, f.text()));
+        let reviewer = c.auto.reviewer.and_then(|k| self.ai_chat_ix(k)).filter(|j| Self::ai_session_of(&self.ai.chats[*j]).is_some());
+        match reviewer {
+            Some(j) => {
+                let rid = Self::ai_session_of(&self.ai.chats[j]).expect("filtered");
+                let limit = self.ai.review.level_rounds(&level);
+                let rounds = self.ai.chats[i].auto.rounds;
+                let last = if rounds >= limit { format!(" This is your last look ({limit} round(s) at {level}): sign off, or what is open goes to the user as it is.") } else { String::new() };
+                let text = if rounds == 0 {
+                    format!("(nib: the agent said its job is done again:\n{}\nReview its work as it is now (`nib-review work`), at {level}.{last})", f.text())
+                } else {
+                    format!("(nib: the agent answered round {rounds} and says it is done again:\n{}\nRead its answers (`nib-review comments --all`) and what changed since your round (`nib-review work` has the command). Resolve what is settled, reopen or add what is not, then send or approve.{last})", f.text())
+                };
+                self.ai_tell(rid, text);
+                self.ai.chats[i].turns.push(Turn::new(Who::Review, format!("auto-review ({level}): the reviewer looks again")));
+                Some(Task::none())
+            }
+            None => Some(self.ai_review_open(i, &level, f)),
+        }
+    }
+
+    /// Start chat `i`'s reviewer at `level`, with `f` (what it said it did) in its brief.
+    fn ai_review_open(&mut self, i: usize, level: &str, f: &AiFinished) -> Task<Message> {
+        let cfg = self.ai.review.clone();
+        let c = &self.ai.chats[i];
+        let agent = cfg.agent.as_deref().and_then(AiAgent::from_id).or(c.agent).unwrap_or(AiAgent::Claude);
+        let chosen = cfg.model.clone().or_else(|| (Some(agent) == c.agent).then(|| c.chosen.clone()).flatten());
+        let effort = cfg.effort.clone().or_else(|| c.effort.clone());
+        let task = c.turns.iter().find(|t| t.who == Who::User).map(|t| t.text.clone()).unwrap_or_default();
+        let name = super::stage::agent_name(c).unwrap_or_else(|| "the agent".to_string());
+        let reviewed = c.key;
+        let key = self.ai.next_key;
+        self.ai.next_key += 1;
+        let brief = format!(
+            "(nib: review the work of {name} at scrutiny {level}.)\n\nThe task it was given:\n{task}\n\nWhat it says it did:\n{}\n\n\
+             Start with `nib-review work` (where its work is, and the git commands that show it) and `nib-review plan`. \
+             Comment with `nib-review comment`, then `nib-review send`, or sign off with `nib-review approve`.",
+            f.text()
+        );
+        let mut r = Chat {
+            key,
+            agent: Some(agent),
+            chosen,
+            effort,
+            mode: AiMode::Auto,
+            name: Some(format!("review-{name}")),
+            auto: Auto { level: level.to_string(), reviews: Some(reviewed), ..Default::default() },
+            ..Default::default()
+        };
+        r.prompt = iced::widget::text_editor::Content::with_text(&reviewer_prompt(&cfg, level));
+        r.turns.push(Turn::new(Who::User, brief.clone()));
+        r.queued = Some(brief);
+        r.busy = true;
+        self.ai.chats.push(r);
+        let j = self.ai.chats.len() - 1;
+        let c = &mut self.ai.chats[i];
+        c.auto.reviewer = Some(key);
+        c.turns.push(Turn::new(Who::Review, format!("auto-review ({level}): a reviewer reads the plan and the changes before you are asked")));
+        self.ai_as(j, |a| a.ai_start(agent))
+    }
+
+    /// The reviewer in chat `j` sent a round or signed off.
+    pub(super) fn ai_review_event(&mut self, j: usize, r: AiReview) -> Task<Message> {
+        let Some(i) = self.ai.chats[j].auto.reviews.and_then(|k| self.ai_chat_ix(k)) else { return Task::none() };
+        match r {
+            AiReview::Sent { round, message, threads, open } => {
+                let level = self.ai.chats[i].auto.level.clone();
+                let limit = self.ai.review.level_rounds(&level);
+                let c = &mut self.ai.chats[i];
+                c.auto.rounds += 1;
+                (c.auto.threads, c.auto.open) = (threads, open);
+                // Past its level's rounds: the user decides on what is open.
+                if c.auto.rounds > limit {
+                    c.auto.rounds = limit;
+                    return self.ai_review_release(i, End::Limit);
+                }
+                c.turns.push(Turn::new(Who::Review, format!("auto-review round {round}: {open} open comment{}", if open == 1 { "" } else { "s" })));
+                let Some(id) = Self::ai_session_of(c) else { return Task::none() };
+                // Its word stays held: it is still under review while it answers.
+                let held = c.auto.held.clone();
+                c.auto.answering = true;
+                self.ai_tell(id, message);
+                self.ai.chats[i].auto.held = held;
+                Task::none()
+            }
+            AiReview::Approved { note, threads, open } => {
+                let c = &mut self.ai.chats[i];
+                (c.auto.threads, c.auto.open) = (threads, open);
+                self.ai_review_release(i, End::Approved(note))
+            }
+        }
+    }
+
+    /// Chat `i`'s review is over: its word that the job is done goes to the user, with what the
+    /// review came to.
+    fn ai_review_release(&mut self, i: usize, end: End) -> Task<Message> {
+        let c = &mut self.ai.chats[i];
+        let Some(f) = c.auto.held.take() else { return Task::none() };
+        let note = match &end {
+            End::Approved(n) if !n.is_empty() => format!("\nThe reviewer: {n}"),
+            _ => String::new(),
+        };
+        c.auto.end = Some(end);
+        c.auto.answering = false;
+        let summary = c.auto.summary().unwrap_or_default();
+        c.turns.push(Turn::new(Who::Review, format!("{summary}{note}")));
+        c.finished = Some(f);
+        if i == self.ai.cur && self.ai.front {
+            self.ai.accepting = true;
+        }
+        Task::none()
+    }
+
+    /// Skip chat `i`'s review (or, `i` being a reviewer, the review it does): the reviewer is
+    /// ended, its comments stay, and the agent's word goes to the user now.
+    pub(super) fn ai_review_skip(&mut self, i: usize) -> Task<Message> {
+        let i = match self.ai.chats.get(i).and_then(|c| c.auto.reviews) {
+            Some(k) => match self.ai_chat_ix(k) {
+                Some(i) => i,
+                None => return Task::none(),
+            },
+            None => i,
+        };
+        if !self.ai.chats[i].auto.under_review() {
+            return self.flash_info("no review under way for this agent");
+        }
+        let t = self.ai_review_release(i, End::Skipped);
+        let k = self.ai.chats[i].auto.reviewer.take();
+        let kill = match k.and_then(|k| self.ai_chat_ix(k)) {
+            Some(j) => self.ai_kill(j),
+            None => Task::none(),
+        };
+        Task::batch([t, kill])
+    }
+
+    /// Chat `i`'s scrutiny level, saved as the one new agents start with.
+    pub(super) fn ai_review_level(&mut self, i: usize, level: String) -> Task<Message> {
+        if !REVIEW_LEVEL_NAMES.contains(&level.as_str()) {
+            return self.flash_warn(format!("auto-review levels: {}", REVIEW_LEVEL_NAMES.join(", ")));
+        }
+        let Some(c) = self.ai.chats.get_mut(i).filter(|c| c.auto.reviews.is_none()) else { return Task::none() };
+        c.auto.level = level.clone();
+        self.ai.review.level = level.clone();
+        let prompt = self.ai.review.prompt.clone();
+        Task::batch([self.ai_save_review(level.clone(), prompt), self.flash_info(format!("auto-review: {level}"))])
+    }
+
+    /// The user's review prompt is now `text` (`nib ctl ai review prompt`): saved.
+    pub(in crate::app) fn ai_review_prompt_set(&mut self, text: String) -> Task<Message> {
+        let prompt = Some(text.trim().to_string()).filter(|p| !p.is_empty());
+        self.ai.review_prompt = iced::widget::text_editor::Content::with_text(prompt.as_deref().unwrap_or_default());
+        self.ai.review.prompt = prompt.clone();
+        self.ai.review_save_seq += 1;
+        self.ai_save_review(self.ai.review.level.clone(), prompt)
+    }
+
+    /// Write `[ai.review] level` and `prompt` to config.toml, off the UI thread.
+    pub(super) fn ai_save_review(&self, level: String, prompt: Option<String>) -> Task<Message> {
+        Task::perform(
+            async move { nib_editor::Config::save_ai_review(&level, prompt.as_deref()).err().map(|e| format!("{e:#}")) },
+            |e| Message::Ai(Msg::Saved(e)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_say_how_it_ended() {
+        let mut a = Auto { level: "medium".into(), rounds: 2, threads: 3, open: 1, ..Default::default() };
+        assert_eq!(a.summary(), None);
+        a.end = Some(End::Approved("fine".into()));
+        assert_eq!(a.summary().unwrap(), "Auto-reviewed (medium): signed off after 2 rounds · 3 threads · 2 accepted · 1 open");
+        a.end = Some(End::Limit);
+        assert!(a.summary().unwrap().ends_with("you decide"));
+        let p = reviewer_prompt(&ReviewConfig { prompt: Some("No Rust idioms.".into()), ..Default::default() }, "low");
+        assert!(p.contains("Scrutiny: low") && p.ends_with("No Rust idioms."));
+    }
+}

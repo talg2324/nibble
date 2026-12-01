@@ -206,6 +206,13 @@ you: a message that starts `(nib: the user reviewed your work: round N …)` and
 comment with its id, the file and lines (or `your plan` and its lines), and the lines' text as
 they were when it was written.
 
+With **auto-review** on, nib's reviewer reads your work first, as soon as you run
+`nib-mail done`: its rounds start `(nib: nib's auto-reviewer reviewed your work: round N …)`, and
+the user is asked to accept your work only once it signs off. Its comments (by `reviewer`) are
+answered exactly like the user's; it resolves its own when your answer or change settles them,
+and the user resolves theirs. Disagree with a reason when you think a comment is wrong: the
+user decides on what you and the reviewer do not agree on.
+
 ```sh
 nib-review comments            # the open comments again (--all: the resolved ones too)
 nib-review reply ID "…"        # answer one

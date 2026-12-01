@@ -24,6 +24,9 @@ const GIT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
 /// A page of text under a magnifying glass: the Review tab (what changed, read like a pull request).
 const REVIEW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 21H5.5A1.5 1.5 0 0 1 4 19.5v-15A1.5 1.5 0 0 1 5.5 3h10A1.5 1.5 0 0 1 17 4.5V8.5"/><path d="M7.5 7.5h6M7.5 11h3M7.5 14.5h2"/><circle cx="15.5" cy="15" r="4"/><path d="M18.5 18l2.5 2.5"/></svg>"#;
 
+/// A magnifying glass: an agent's auto-review (tinted by its state where it is drawn).
+const MAGNIFIER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5"/></svg>"##;
+
 /// The letters SSH, drawn in strokes like the other icons: the SSH panel.
 const REMOTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.6000000000000005 8.6C6.1000000000000005 7.7 5.2 7.2 4.1 7.2C2.5999999999999996 7.2 1.6 8.1 1.6 9.3C1.6 12.1 6.8 11 6.8 14.3C6.8 15.8 5.6000000000000005 16.8 4.0 16.8C2.8 16.8 1.7999999999999998 16.2 1.2 15.3 M14.4 8.6C13.9 7.7 13.0 7.2 11.9 7.2C10.4 7.2 9.4 8.1 9.4 9.3C9.4 12.1 14.6 11 14.6 14.3C14.6 15.8 13.4 16.8 11.8 16.8C10.6 16.8 9.6 16.2 9.0 15.3 M17.4 7.2V16.8M22.8 7.2V16.8M17.4 12H22.8"/></svg>"#;
 
@@ -71,6 +74,8 @@ pub struct Icons {
     pub apps_on: svg::Handle,
     pub gear: svg::Handle,
     pub gear_on: svg::Handle,
+    /// Drawn white: tint it with `svg::Style::color`.
+    pub magnifier: svg::Handle,
     pub logo: svg::Handle,
     pub logo_small: svg::Handle,
     pub win_minimize: svg::Handle,
@@ -98,6 +103,7 @@ impl Icons {
             apps_on: handle(APPS, on),
             gear: handle(GEAR, off),
             gear_on: handle(GEAR, on),
+            magnifier: svg::Handle::from_memory(MAGNIFIER.as_bytes()),
             logo: handle(&LOGO.replace("ACCENT", on), off),
             logo_small: handle(&LOGO_SMALL.replace("ACCENT", on), off),
             win_minimize: svg::Handle::from_memory(WIN_MINIMIZE.as_bytes()),

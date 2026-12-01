@@ -2,19 +2,40 @@
 //! of its plan, sent to it in rounds; it answers each one (`nib-review reply`) and the
 //! user resolves them.
 //!
+//! An auto-reviewer (a session opened with `AiOpen::reviews`) writes in the same review, as
+//! `reviewer`: it comments, sends rounds and signs off with `nib-review` too (`reviewer_run`),
+//! through letters to nib that the daemon carries out (`reviewer_edit`), so a sandboxed
+//! reviewer needs to write nowhere but its own outbox.
+//!
 //! Kept beside the agent's branch record, in its own part of the session's mailbox folder
 //! (`work::kept_dir`: `work/<agent>.review.json`). Like `nib-mail` and `nib-work`, `nib-review` is this binary
 //! run by the agent as a plain command.
 
 use crate::mail::{self, Report};
 use crate::work;
-use nib_proto::{Review, ReviewComment, ReviewOp, ReviewReply};
+use nib_proto::{AiReview, Review, ReviewComment, ReviewOp, ReviewReply};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// Who writes what the user writes.
 pub const USER: &str = "user";
+/// Who writes what the auto-reviewer writes.
+pub const REVIEWER: &str = "reviewer";
+
+/// What an auto-reviewer does to the review of the work it reviews: sent to nib as a letter
+/// (`mail::Report::Review`), carried out by the daemon (`reviewer_edit`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ReviewerOp {
+    Comment(ReviewComment),
+    Reply { to: String, body: String },
+    /// Only its own comments.
+    Resolve { comment: String, resolved: bool },
+    /// Send the open comments to the agent: the next round.
+    Send,
+    /// Sign off on the work.
+    Approve { note: String },
+}
 
 /// What is kept: the review, and the work tree as it was when the review was last sent (a
 /// commit made for that, `diff::snapshot`).
@@ -130,23 +151,11 @@ pub fn edit(mailbox: &Path, agent: &str, op: ReviewOp) -> Result<(), String> {
     let mut k = kept(mailbox, agent);
     let find = |k: &mut Kept, id: &str| k.review.comments.iter().position(|c| c.id == id).ok_or(format!("no comment {id}"));
     match op {
-        ReviewOp::Comment(c) => {
-            if c.body.trim().is_empty() {
-                return Err("the comment is empty".to_string());
-            }
-            if c.plan {
-                let lines = work::plan(mailbox, agent).ok_or("this agent has recorded no plan")?.lines().count() as u32;
-                if c.path.is_some() || c.start_line == 0 || c.end_line < c.start_line || c.start_line > lines {
-                    return Err(format!("a comment on the plan is on its lines: 1 to {lines}"));
-                }
-            }
-            k.next += 1;
-            k.review.comments.push(ReviewComment { id: format!("c{}", k.next), author: USER.to_string(), round: 0, resolved: false, drifted: false, replies: Vec::new(), body: c.body.trim().to_string(), ..c });
-        }
+        ReviewOp::Comment(c) => add(mailbox, agent, &mut k, c, USER)?,
         ReviewOp::Reply { to, body } => reply(&mut k, &to, &body, USER)?,
         ReviewOp::Resolve { comment, resolved } => {
             let i = find(&mut k, &comment)?;
-            k.review.comments[i].resolved = resolved;
+            set_resolved(&mut k.review.comments[i], resolved, USER);
         }
         ReviewOp::Remove { comment } => {
             let i = find(&mut k, &comment)?;
@@ -155,6 +164,63 @@ pub fn edit(mailbox: &Path, agent: &str, op: ReviewOp) -> Result<(), String> {
         ReviewOp::Send => return Err("sending is not an edit".to_string()),
     }
     keep(mailbox, agent, &k).map_err(|e| e.to_string())
+}
+
+/// A new comment by `author`, checked.
+fn add(mailbox: &Path, agent: &str, k: &mut Kept, c: ReviewComment, author: &str) -> Result<(), String> {
+    if c.body.trim().is_empty() {
+        return Err("the comment is empty".to_string());
+    }
+    if c.plan {
+        let lines = work::plan(mailbox, agent).ok_or("this agent has recorded no plan")?.lines().count() as u32;
+        if c.path.is_some() || c.start_line == 0 || c.end_line < c.start_line || c.start_line > lines {
+            return Err(format!("a comment on the plan is on its lines: 1 to {lines}"));
+        }
+    }
+    k.next += 1;
+    k.review.comments.push(ReviewComment { id: format!("c{}", k.next), author: author.to_string(), round: 0, resolved: false, resolved_by: String::new(), drifted: false, replies: Vec::new(), body: c.body.trim().to_string(), ..c });
+    Ok(())
+}
+
+fn set_resolved(c: &mut ReviewComment, resolved: bool, by: &str) {
+    c.resolved = resolved;
+    c.resolved_by = if resolved { by.to_string() } else { String::new() };
+}
+
+/// How many threads the review has, and how many of them are open.
+fn counts(k: &Kept) -> (u32, u32) {
+    let all = &k.review.comments;
+    (all.len() as u32, all.iter().filter(|c| !c.resolved).count() as u32)
+}
+
+/// Carry out `op` of the auto-reviewer of `agent`'s work. `snapshot`: for `Send`, the agent's
+/// work tree as it is now, as a commit. What the client is told (`AiEvent::Review`), if
+/// anything.
+pub fn reviewer_edit(mailbox: &Path, agent: &str, op: ReviewerOp, snapshot: Option<String>) -> Result<Option<AiReview>, String> {
+    let mut k = kept(mailbox, agent);
+    match op {
+        ReviewerOp::Comment(c) => add(mailbox, agent, &mut k, c, REVIEWER)?,
+        ReviewerOp::Reply { to, body } => reply(&mut k, &to, &body, REVIEWER)?,
+        ReviewerOp::Resolve { comment, resolved } => {
+            let c = k.review.comments.iter_mut().find(|c| c.id == comment).ok_or(format!("no comment {comment}"))?;
+            if c.author != REVIEWER {
+                return Err(format!("{comment} is the user's: only they resolve it"));
+            }
+            set_resolved(c, resolved, REVIEWER);
+        }
+        ReviewerOp::Send => {
+            let message = send(mailbox, agent, snapshot, REVIEWER)?;
+            let k = kept(mailbox, agent);
+            let (threads, open) = counts(&k);
+            return Ok(Some(AiReview::Sent { round: k.review.round, message, threads, open }));
+        }
+        ReviewerOp::Approve { note } => {
+            let (threads, open) = counts(&k);
+            return Ok(Some(AiReview::Approved { note: note.trim().to_string(), threads, open }));
+        }
+    }
+    keep(mailbox, agent, &k).map_err(|e| e.to_string())?;
+    Ok(None)
 }
 
 fn reply(k: &mut Kept, to: &str, body: &str, author: &str) -> Result<(), String> {
@@ -204,7 +270,8 @@ fn said(c: &ReviewComment) -> String {
 
 /// Send the review: the next round. Gives what to say to the agent. `snapshot`: the agent's
 /// work tree as it is now, as a commit (`None`: it has no work tree of its own).
-pub fn send(mailbox: &Path, agent: &str, snapshot: Option<String>) -> Result<String, String> {
+/// `by`: who sends it, the user or the auto-reviewer.
+pub fn send(mailbox: &Path, agent: &str, snapshot: Option<String>, by: &str) -> Result<String, String> {
     let mut k = kept(mailbox, agent);
     let open: Vec<&ReviewComment> = k.review.comments.iter().filter(|c| !c.resolved).collect();
     if open.is_empty() {
@@ -212,11 +279,15 @@ pub fn send(mailbox: &Path, agent: &str, snapshot: Option<String>) -> Result<Str
     }
     let round = k.review.round + 1;
     let n = open.len();
+    let who = if by == REVIEWER { "nib's auto-reviewer" } else { "the user" };
     let mut text = format!(
-        "(nib: the user reviewed your work: round {round}, {n} open comment{}. For each one: make the change, or say why not, and answer it with `nib-review reply ID \"what you did\"`. \
+        "(nib: {who} reviewed your work: round {round}, {n} open comment{}. For each one: make the change, or say why not, and answer it with `nib-review reply ID \"what you did\"`. \
          Do not leave one unanswered. When all are answered and you have checked your work again, run `nib-mail done` again. `nib-review comments` lists them again. nib-work skill, \"A review\".)\n",
         if n == 1 { "" } else { "s" }
     );
+    if by == REVIEWER {
+        text.push_str("(The auto-reviewer reads your answers and the changes when you run `nib-mail done` again, and resolves its comments or comes back; the user sees all of it. Comments by `user` are the user's own.)\n");
+    }
     if open.iter().any(|c| c.plan) {
         text.push_str(
             "(A comment on \"your plan\" is about the plan you recorded, and quotes its lines: if it changes what you will do, revise the plan and record it again with `nib-work plan FILE`, \
@@ -242,6 +313,19 @@ const USAGE: &str = "usage:
   nib-review comments [--all]     the user's open review comments on your work (--all: the resolved ones too)
   nib-review reply ID TEXT...     answer comment ID: what you changed, or why not";
 
+const REVIEWER_USAGE: &str = "usage (you are an auto-reviewer: the nib-review skill):
+  nib-review work                      the work you review: its branch, base, work tree, and the git commands that show it
+  nib-review plan                      the plan the agent recorded, with line numbers
+  nib-review comments [--all]          the open comments (--all: the resolved ones too), the agent's answers under them
+  nib-review comment [--on PATH[:LINE[-END]] | --plan LINE[-END]] TEXT...
+                                       a comment on lines of a file (PATH relative to the project), a whole file,
+                                       lines of the plan, or (neither) the work as a whole
+  nib-review reply ID TEXT...          answer under comment ID
+  nib-review resolve ID                accept the answer to one of your comments (the user's are theirs)
+  nib-review reopen ID                 open one of yours again
+  nib-review send                      send the open comments to the agent (a round), then stop and wait
+  nib-review approve [TEXT...]         sign off on the work; open comments go to the user as they are";
+
 /// `nibd review …`, run by an agent. Returns the exit code; prints to stdout / stderr.
 pub fn cli(args: &[String]) -> i32 {
     if let Some(code) = crate::cli::help(args, USAGE, false) {
@@ -251,7 +335,118 @@ pub fn cli(args: &[String]) -> i32 {
         eprintln!("nib-review: only works inside an agent that nib started (NIB_MAILBOX and NIB_AGENT are not set)");
         return 2;
     };
+    // An auto-reviewer: its commands are about the work it reviews.
+    if let Some(reviewed) = std::env::var("NIB_REVIEWS").ok().filter(|r| !r.is_empty()) {
+        return crate::cli::print(reviewer_run(&mailbox, &agent, &reviewed, args));
+    }
     crate::cli::print(run(&mailbox, &agent, args))
+}
+
+/// `nib-review LINE[-END]` and `PATH[:LINE[-END]]` parts: the lines (0, 0: none given).
+fn lines_of(s: &str) -> Option<(u32, u32)> {
+    match s.split_once('-') {
+        Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)).filter(|(a, b)| *a >= 1 && b >= a),
+        None => s.parse().ok().filter(|a| *a >= 1).map(|a| (a, a)),
+    }
+}
+
+/// `cli` for an auto-reviewer with mailbox id `me`, reviewing the work of `agent`.
+pub fn reviewer_run(mailbox: &Path, me: &str, agent: &str, args: &[String]) -> (String, i32) {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let k = kept(mailbox, agent);
+    let rec = work::record(mailbox, agent);
+    let post = |op: ReviewerOp, done: String| -> (String, i32) {
+        match serde_json::to_string(&Report::Review(op)) {
+            Ok(text) => match mail::post_from(mailbox, me, &mail::Letter { from: me.to_string(), to: mail::NIB.into(), text, at: mail::now() }) {
+                Ok(()) => (done, 0),
+                Err(e) => (format!("nib-review: {e}"), 1),
+            },
+            Err(e) => (format!("nib-review: {e}"), 1),
+        }
+    };
+    let find = |id: &str| k.review.comments.iter().find(|c| c.id == id);
+    match words.as_slice() {
+        ["work"] => {
+            let Some(r) = rec else { return ("the agent has no branch of its own: there is nothing to review".to_string(), 1) };
+            let mut out = format!(
+                "branch: {}\nbase:   {}\ntree:   {}\nwhole work:  git -C {} diff {}...{}   (and git -C {} status for what is not committed: run git diff there too)\n",
+                r.branch, r.base, r.tree.display(), r.tree.display(), r.base, r.branch, r.tree.display()
+            );
+            if let Some(since) = &k.since {
+                out.push_str(&format!("since the last round ({}): git -C {} diff {}\n", k.review.round, r.tree.display(), since));
+            }
+            out.push_str("Read files there, never in the project folder. Do not change any file.");
+            (out, 0)
+        }
+        ["plan"] => match work::plan(mailbox, agent) {
+            Some(plan) => (plan.lines().enumerate().map(|(i, l)| format!("{:>4}  {l}", i + 1)).collect::<Vec<_>>().join("\n"), 0),
+            None => ("the agent recorded no plan".to_string(), 0),
+        },
+        ["comments"] | ["comments", "--all"] => {
+            let all = words.len() == 2;
+            let shown: Vec<String> = k.review.comments.iter().filter(|c| all || !c.resolved).map(|c| format!("{}{}{}", if c.resolved { "(resolved) " } else { "" }, if c.round == 0 { "(not sent yet) " } else { "" }, said(c))).collect();
+            (if shown.is_empty() { "no open comments".to_string() } else { shown.join("\n") }, 0)
+        }
+        ["comment", rest @ ..] => {
+            let mut c = ReviewComment::default();
+            let body = match rest {
+                ["--plan", at, text @ ..] => {
+                    let Some((a, b)) = lines_of(at) else { return (format!("nib-review: --plan takes LINE or LINE-END, not {at}"), 2) };
+                    let lines = work::plan(mailbox, agent).map(|p| p.lines().count() as u32).unwrap_or(0);
+                    if b > lines {
+                        return (format!("nib-review: the plan has {lines} lines"), 1);
+                    }
+                    (c.plan, c.start_line, c.end_line) = (true, a, b);
+                    c.anchor = work::plan(mailbox, agent).unwrap_or_default().lines().skip(a as usize - 1).take((b - a + 1) as usize).collect::<Vec<_>>().join("\n");
+                    text
+                }
+                ["--on", at, text @ ..] => {
+                    let (path, lines) = match at.rsplit_once(':') {
+                        Some((p, l)) if lines_of(l).is_some() => (p, lines_of(l)),
+                        _ => (*at, None),
+                    };
+                    let Some(r) = &rec else { return ("the agent has no branch of its own: there is nothing to review".to_string(), 1) };
+                    let file = r.dir.join(path);
+                    if lines.is_some() && !file.is_file() {
+                        return (format!("nib-review: no file {path} in the agent's work tree ({})", r.dir.display()), 1);
+                    }
+                    if let Some((a, b)) = lines {
+                        let n = fs::read_to_string(&file).map(|t| t.lines().count() as u32).unwrap_or(0);
+                        if b > n {
+                            return (format!("nib-review: {path} has {n} lines"), 1);
+                        }
+                        (c.start_line, c.end_line) = (a, b);
+                    }
+                    c.path = Some(path.to_string());
+                    text
+                }
+                text => text,
+            };
+            if body.is_empty() {
+                return (REVIEWER_USAGE.to_string(), 2);
+            }
+            c.body = body.join(" ");
+            post(ReviewerOp::Comment(c), "comment written (it goes to the agent with `nib-review send`)".to_string())
+        }
+        ["reply", id, text @ ..] if !text.is_empty() => match find(id) {
+            Some(_) => post(ReviewerOp::Reply { to: id.to_string(), body: text.join(" ") }, format!("answered under {id}")),
+            None => (format!("nib-review: no comment {id}"), 1),
+        },
+        [verb @ ("resolve" | "reopen"), id] => match find(id) {
+            Some(c) if c.author != REVIEWER => (format!("nib-review: {id} is the user's: only they resolve it"), 1),
+            Some(_) => post(ReviewerOp::Resolve { comment: id.to_string(), resolved: *verb == "resolve" }, format!("{id} {}", if *verb == "resolve" { "resolved" } else { "open again" })),
+            None => (format!("nib-review: no comment {id}"), 1),
+        },
+        ["send"] => {
+            let open = k.review.comments.iter().filter(|c| !c.resolved).count();
+            if open == 0 {
+                return ("nib-review: there are no open comments to send: comment first, or sign off with `nib-review approve`".to_string(), 1);
+            }
+            post(ReviewerOp::Send, format!("sent: {open} open comment(s) go to the agent. Stop here: you are woken when it has answered and run nib-mail done again."))
+        }
+        ["approve", note @ ..] => post(ReviewerOp::Approve { note: note.join(" ") }, "signed off: the user now sees the work and your review. Stop here.".to_string()),
+        _ => (REVIEWER_USAGE.to_string(), 2),
+    }
 }
 
 /// `cli` for the agent with mailbox id `agent`: what to print, and the exit code.
@@ -276,7 +471,7 @@ pub fn run(mailbox: &Path, agent: &str, args: &[String]) -> (String, i32) {
                 return (format!("nib-review: {e}"), 1);
             }
             mail::report(mailbox, agent, &Report::Work);
-            let left = k.review.comments.iter().filter(|c| c.round > 0 && !c.resolved && c.replies.last().is_none_or(|r| r.author == USER)).count();
+            let left = k.review.comments.iter().filter(|c| c.round > 0 && !c.resolved && c.replies.last().is_none_or(|r| r.author == USER || r.author == REVIEWER)).count();
             (format!("answered {id}; {left} still to answer"), 0)
         }
         _ => (USAGE.to_string(), 2),
@@ -309,8 +504,8 @@ mod tests {
         // Not sent yet: the agent sees nothing, and cannot answer.
         assert_eq!(go(&["comments"]), ("no open review comments".to_string(), 0));
         assert_eq!(go(&["reply", "c1", "done"]).1, 1);
-        assert!(send(&mailbox, me, None).is_ok());
-        let text = send(&mailbox, me, Some("abc123".into())).unwrap();
+        assert!(send(&mailbox, me, None, USER).is_ok());
+        let text = send(&mailbox, me, Some("abc123".into()), USER).unwrap();
         assert!(text.contains("round 2, 2 open comments") && text.contains("[c1] a.rs:2-3\n  > fn b() {\n  >     1\nuser: Return 2 here.") && text.contains("[c2] the work as a whole"), "{text}");
         assert_eq!(since(&mailbox, me).as_deref(), Some("abc123"));
         let r = load(&mailbox, me, &tree);
@@ -334,7 +529,7 @@ mod tests {
         edit(&mailbox, me, ReviewOp::Reply { to: "c1".into(), body: "thanks".into() }).unwrap();
         edit(&mailbox, me, ReviewOp::Resolve { comment: "c1".into(), resolved: true }).unwrap();
         edit(&mailbox, me, ReviewOp::Remove { comment: "c2".into() }).unwrap();
-        assert!(send(&mailbox, me, None).is_err());
+        assert!(send(&mailbox, me, None, USER).is_err());
         assert!(go(&["comments", "--all"]).0.starts_with("(resolved) [c1]"));
         assert!(edit(&mailbox, me, ReviewOp::Resolve { comment: "c9".into(), resolved: true }).is_err());
         forget(&mailbox, me);
@@ -363,7 +558,7 @@ mod tests {
         let r = load(&mailbox, me, &tree);
         assert!(r.comments.iter().all(|c| c.plan && c.path.is_none() && !c.drifted) && r.comments[1].anchor == "2. test it", "{r:?}");
 
-        let text = send(&mailbox, me, None).unwrap();
+        let text = send(&mailbox, me, None, USER).unwrap();
         assert!(text.contains("`nib-work plan FILE`") && text.contains("[c1] your plan:3-4\n  > 1. write it\n  > 2. test it\nuser: Test first.") && text.contains("[c2] your plan:4\n"), "{text}");
         assert!(go(&["comments"]).0.contains("[c2] your plan:4\n  > 2. test it\nuser: With what?"));
         assert_eq!(go(&["reply", "c2", "cargo", "test"]), ("answered c2; 1 still to answer".to_string(), 0));
@@ -376,6 +571,65 @@ mod tests {
         assert!(c1.drifted && c1.anchor == "1. write it\n2. test it" && c1.end_line <= 7, "{c1:?}");
         assert_eq!((c2.start_line, c2.end_line, c2.drifted, c2.replies[0].body.as_str()), (6, 6, false, "cargo test"));
         assert!(go(&["comments"]).0.contains("[c1] your plan:3-4 (these lines changed since; the numbers are approximate)"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An auto-reviewer's `nib-review`: checked where it runs, carried out by the daemon from
+    /// its letters (`reviewer_edit`); it resolves only its own comments; its rounds say who
+    /// sent them and count the threads.
+    #[test]
+    fn a_reviewer_comments_sends_and_signs_off_through_letters() {
+        let dir = std::env::temp_dir().join(format!("nibd-review-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mailbox = dir.join("mailbox");
+        let (agent, me) = ("claude-1", "claude-2");
+        mail::make_own(&mailbox, agent).unwrap();
+        mail::make_own(&mailbox, me).unwrap();
+        let go = |args: &[&str]| reviewer_run(&mailbox, me, agent, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        // What it posts, carried out as the daemon would.
+        let carry = || -> Vec<Option<AiReview>> {
+            mail::collect(&mailbox)
+                .into_iter()
+                .filter_map(|l| match serde_json::from_str::<Report>(&l.text) {
+                    Ok(Report::Review(op)) => Some(reviewer_edit(&mailbox, agent, op, None).unwrap()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(go(&["work"]).1, 1, "no branch: nothing to review");
+        assert_eq!(go(&["comment", "--plan", "1", "why?"]).1, 1, "no plan yet");
+        work::set_plan(&mailbox, agent, "# Add sum\n\n1. write it\n").unwrap();
+        assert!(go(&["plan"]).0.contains("   3  1. write it"));
+        assert_eq!(go(&["comment", "--plan", "3", "Test", "it", "first."]).1, 0);
+        assert_eq!(go(&["comment", "Too", "much", "reformatting."]).1, 0);
+        assert_eq!(go(&["send"]).1, 1, "nothing carried out yet, so nothing open to send");
+        assert!(carry().iter().all(Option::is_none));
+        // The user's own comment rides along with the reviewer's round.
+        edit(&mailbox, agent, ReviewOp::Comment(ReviewComment { body: "And a doc line.".into(), ..Default::default() })).unwrap();
+        let k = kept(&mailbox, agent);
+        assert_eq!(k.review.comments.iter().map(|c| (c.id.as_str(), c.author.as_str(), c.plan)).collect::<Vec<_>>(), vec![("c1", REVIEWER, true), ("c2", REVIEWER, false), ("c3", USER, false)]);
+        assert_eq!(k.review.comments[0].anchor, "1. write it");
+        assert!(go(&["comments"]).0.contains("(not sent yet) [c1] your plan:3"));
+        assert_eq!(go(&["send"]).1, 0);
+        let Some(Some(AiReview::Sent { round: 1, message, threads: 3, open: 3 })) = carry().pop() else { panic!("a round") };
+        assert!(message.starts_with("(nib: nib's auto-reviewer reviewed your work: round 1, 3 open comments") && message.contains("user: And a doc line."), "{message}");
+        // The agent answers; the reviewer resolves its own, not the user's.
+        assert_eq!(run(&mailbox, agent, &["reply".into(), "c1".into(), "done".into()]), ("answered c1; 2 still to answer".to_string(), 0));
+        assert_eq!(go(&["resolve", "c3"]).1, 1);
+        assert!(reviewer_edit(&mailbox, agent, ReviewerOp::Resolve { comment: "c3".into(), resolved: true }, None).is_err(), "nor by a letter");
+        assert_eq!(go(&["resolve", "c1"]).1, 0);
+        assert_eq!(go(&["reply", "c2", "Still", "there."]).1, 0);
+        assert_eq!(go(&["approve", "Fine;", "c2", "is", "yours."]).1, 0);
+        let out = carry();
+        assert_eq!(out.last(), Some(&Some(AiReview::Approved { note: "Fine; c2 is yours.".into(), threads: 3, open: 2 })));
+        let c = &kept(&mailbox, agent).review.comments;
+        assert!(c[0].resolved && c[0].resolved_by == REVIEWER && c[1].replies[0].author == REVIEWER);
+        // The user resolves too, as the user.
+        edit(&mailbox, agent, ReviewOp::Resolve { comment: "c3".into(), resolved: true }).unwrap();
+        assert_eq!(kept(&mailbox, agent).review.comments[2].resolved_by, USER);
+        edit(&mailbox, agent, ReviewOp::Resolve { comment: "c3".into(), resolved: false }).unwrap();
+        assert_eq!(kept(&mailbox, agent).review.comments[2].resolved_by, "");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

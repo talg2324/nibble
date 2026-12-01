@@ -2757,7 +2757,9 @@ mod tests {
             theme_cfg: Default::default(),
             lsp: vec![],
             compile: Default::default(),
-            ai: Default::default(),
+            // Auto-review off: the tests of agents finishing see the user asked at once; the
+            // ones of auto-review turn it on.
+            ai: nib_editor::config::AiConfig { review: nib_editor::config::ReviewConfig { level: "off".into(), ..Default::default() }, ..Default::default() },
             window: Default::default(),
             launch: crate::Launch {
                 target: nib_editor::Target::Local { nibd: None },

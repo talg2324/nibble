@@ -20,6 +20,7 @@ mod follow;
 mod history;
 mod ink;
 mod question;
+mod review;
 pub(in crate::app) mod select;
 mod stage;
 mod wait;
@@ -68,6 +69,8 @@ enum Who {
     Mail,
     /// The agent's word that its job is done (`AiEvent::Finished`).
     Done,
+    /// What its auto-review is at (`review`): a round sent, a sign-off.
+    Review,
 }
 
 struct Turn {
@@ -255,6 +258,8 @@ pub struct Chat {
     /// Files dropped on the chat, read on this machine: `@` name -> contents. They go with the
     /// message instead of what the daemon would read (it may be on another machine).
     pub(super) dropped: HashMap<String, String>,
+    /// Its auto-review, or the one it does as a reviewer (`review`).
+    auto: review::Auto,
 }
 
 /// What the pane beside an agent's steps shows.
@@ -266,6 +271,8 @@ pub enum Side {
     Skills,
     /// Its system prompt, to edit.
     Prompt,
+    /// Its auto-review: the level, the user's review prompt, how the review stands.
+    Review,
 }
 
 /// One entry of the thinking dropdown.
@@ -306,6 +313,7 @@ impl Side {
             Side::Terminal => "terminal",
             Side::Skills => "skills",
             Side::Prompt => "system",
+            Side::Review => "auto-review",
         }
     }
 }
@@ -596,6 +604,12 @@ pub struct Panel {
     last_prompt: String,
     /// Bumped by each edit of the system prompt: a save waits until the typing stops.
     prompt_save_seq: u64,
+    /// `[ai.review]`: auto-review; its `level` is what new agents start with.
+    review: nib_editor::config::ReviewConfig,
+    /// `[ai.review] prompt`, to edit in the auto-review pane.
+    review_prompt: iced::widget::text_editor::Content,
+    /// Bumped by each edit of the review prompt: a save waits until the typing stops.
+    review_save_seq: u64,
     /// Every agent is paused and the dialog is up: each working chat's key and whether it is
     /// marked for stopping; the row the keyboard is on.
     panic: Option<(Vec<(u64, bool)>, usize)>,
@@ -683,6 +697,9 @@ impl Default for Panel {
             last_effort: None,
             last_prompt: String::new(),
             prompt_save_seq: 0,
+            review: Default::default(),
+            review_prompt: Default::default(),
+            review_save_seq: 0,
             panic: None,
             ticking: false,
             follow: None,
@@ -782,7 +799,8 @@ impl Panel {
         let mut p = Self {
             cloud_models: cfg.cloud_models,
             image_zoom_delay: zoom_delay(cfg.image_zoom_delay),
-            pick_model: cfg.pick_model, wpf: cfg.worktree_per_feature, last: last.clone(), last_effort: cfg.effort, last_prompt: cfg.prompt.unwrap_or_default(), ..Default::default() };
+            pick_model: cfg.pick_model, wpf: cfg.worktree_per_feature, last: last.clone(), last_effort: cfg.effort, last_prompt: cfg.prompt.unwrap_or_default(),
+            review_prompt: iced::widget::text_editor::Content::with_text(cfg.review.prompt.as_deref().unwrap_or_default()), review: cfg.review, ..Default::default() };
         // The first chat is with the one picked last time.
         if let Some((agent, model)) = last {
             (p.chats[0].agent, p.chats[0].chosen) = (Some(agent), model);
@@ -801,6 +819,11 @@ impl Panel {
         if let Some(agent) = cfg.agent.as_deref().and_then(AiAgent::from_id) {
             self.last = Some((agent, cfg.model.clone()));
         }
+        if self.review.prompt != cfg.review.prompt {
+            self.review_prompt = iced::widget::text_editor::Content::with_text(cfg.review.prompt.as_deref().unwrap_or_default());
+            self.review_save_seq += 1;
+        }
+        self.review = cfg.review.clone();
         std::mem::replace(&mut self.wpf, cfg.worktree_per_feature) != cfg.worktree_per_feature
     }
 
@@ -817,6 +840,7 @@ impl Panel {
             prompt: self.last_prompt_opt(),
             image_zoom_delay: self.image_zoom_delay.as_secs_f32(),
             worktree_per_feature: self.wpf,
+            review: self.review.clone(),
         });
         p.open = self.open;
         p
@@ -853,6 +877,7 @@ impl Panel {
 
     /// `c` with the thinking level and system prompt the last agent started with.
     pub(super) fn seeded(&self, mut c: Chat) -> Chat {
+        c.auto.level = self.review.level.clone();
         c.effort = self.last_effort.clone();
         c.prompt = iced::widget::text_editor::Content::with_text(&self.last_prompt);
         c
@@ -1031,6 +1056,17 @@ pub enum Msg {
     Saved(Option<String>),
     /// The system prompt was last edited at this `prompt_save_seq`: save it if nothing came after.
     SavePrompt(u64),
+    /// The shown agent's auto-review level (`off`, `low`, `medium`, `high`); also what new
+    /// agents start with.
+    ReviewLevel(String),
+    /// An edit in the auto-review pane's prompt (`[ai.review] prompt`).
+    ReviewPrompt(iced::widget::text_editor::Action),
+    /// The review prompt was last edited at this `review_save_seq`: save it if nothing came after.
+    SaveReviewPrompt(u64),
+    /// Skip the shown agent's review (or the one the shown reviewer does): the user is asked now.
+    ReviewSkip,
+    /// Show the shown agent's reviewer, or the agent the shown reviewer reviews.
+    ReviewShow,
     /// A picture in a reply was clicked: open it in a tab (URL as written).
     OpenImage(String),
     /// A mailbox message was clicked: show it in full, or clip it again (its number, see `mail_count`).
@@ -1555,6 +1591,30 @@ impl App {
                 if seq == self.ai.prompt_save_seq {
                     let prompt = Some(self.ai.prompt.text().trim().to_string()).filter(|p| !p.is_empty());
                     return self.ai_remember_tuning(self.ai.last_effort.clone(), prompt);
+                }
+            }
+            Msg::ReviewLevel(level) => return self.ai_review_level(self.ai.cur, level),
+            Msg::ReviewPrompt(action) => {
+                let edit = action.is_edit();
+                self.ai.review_prompt.perform(action);
+                if edit {
+                    self.ai.review_save_seq += 1;
+                    let seq = self.ai.review_save_seq;
+                    return Task::perform(super::async_sleep(std::time::Duration::from_millis(400)), move |_| Message::Ai(Msg::SaveReviewPrompt(seq)));
+                }
+            }
+            Msg::SaveReviewPrompt(seq) => {
+                if seq == self.ai.review_save_seq {
+                    let prompt = Some(self.ai.review_prompt.text().trim().to_string()).filter(|p| !p.is_empty());
+                    self.ai.review.prompt = prompt.clone();
+                    return self.ai_save_review(self.ai.review.level.clone(), prompt);
+                }
+            }
+            Msg::ReviewSkip => return self.ai_review_skip(self.ai.cur),
+            Msg::ReviewShow => {
+                let to = self.ai.auto.reviewer.or(self.ai.auto.reviews);
+                if let Some(j) = to.and_then(|k| self.ai.chats.iter().position(|c| c.key == k)) {
+                    self.ai_select(j);
                 }
             }
             Msg::Answer(allow) => self.ai_answer(allow, None),
@@ -2184,7 +2244,7 @@ impl App {
             "pulling": ai.pulling.as_ref().map(|p| json!({ "model": p.model, "status": p.status, "completed": p.completed, "total": p.total })),
             "deleting": ai.deleting.iter().collect::<Vec<_>>(),
             "turns": ai.turns.len(),
-            "messages": ai.turns.iter().filter(|t| t.who != Who::Step).map(|t| json!({ "from": match t.who { Who::User => "user", Who::Assistant => "assistant", Who::Note | Who::Step => "nib", Who::Mail => "mail", Who::Done => "finished" }, "text": t.text })).collect::<Vec<_>>(),
+            "messages": ai.turns.iter().filter(|t| t.who != Who::Step).map(|t| json!({ "from": match t.who { Who::User => "user", Who::Assistant => "assistant", Who::Note | Who::Step => "nib", Who::Mail => "mail", Who::Done => "finished", Who::Review => "review" }, "text": t.text })).collect::<Vec<_>>(),
             "steps": ai.turns.iter().filter_map(|t| t.step.as_ref()).map(stage::step_json).collect::<Vec<_>>(),
             "shown": ai.shown(),
             "thread": ai.thread,
@@ -2224,7 +2284,18 @@ impl App {
                 "turns": c.turns.len(),
                 "steps": c.turns.iter().filter(|t| t.step.is_some()).count(),
                 "subagents": stage::subagents(c).iter().map(|s| stage::sub_json(c, s)).collect::<Vec<_>>(),
+                "review": {
+                    "level": c.auto.level,
+                    "reviews": c.auto.reviews.and_then(|k| ai.chats.iter().position(|x| x.key == k)),
+                    "reviewer": c.auto.reviewer.and_then(|k| ai.chats.iter().position(|x| x.key == k)),
+                    "under_review": c.auto.under_review(),
+                    "rounds": c.auto.rounds,
+                    "threads": c.auto.threads,
+                    "open": c.auto.open,
+                    "summary": c.auto.summary(),
+                },
             })).collect::<Vec<_>>(),
+            "review_prompt": ai.review_prompt.text().trim_end(),
             "input": ai.input,
             "caret": ai.input[..ai.caret()].chars().count(),
             "menu": self.ai_menu_items().1.iter().map(|s| match s {
@@ -2313,8 +2384,13 @@ impl App {
         self.ai.told_mode = mode;
         let (effort, prompt) = self.ai_tuning(agent);
         self.ai.told_tuning = (effort.clone(), prompt.clone());
-        let remember = self.ai_remember_tuning(effort.clone(), prompt.clone());
-        let open = Request::AiOpen { replace: self.ai.switching.as_ref().map(|s| s.0).or(self.ai.retired), agent, model, tools: true, mode, resume: self.ai.past.clone(), effort, prompt };
+        // A reviewer's tuning is nib's, not what the user last picked.
+        let reviews = self.ai.auto.reviews.and_then(|k| self.ai.chats.iter().find(|c| c.key == k)).and_then(|c| match c.session {
+            Session::Ready(id) => Some(id),
+            _ => None,
+        });
+        let remember = if self.ai.auto.reviews.is_some() { Task::none() } else { self.ai_remember_tuning(effort.clone(), prompt.clone()) };
+        let open = Request::AiOpen { replace: self.ai.switching.as_ref().map(|s| s.0).or(self.ai.retired), agent, model, tools: true, mode, resume: self.ai.past.clone(), effort, prompt, reviews };
         let t = Task::batch([self.request(open, Pending::AiOpen { chat, generation: self.ai.generation }), skills, remember]);
         if !self.pending.values().any(|p| matches!(p, Pending::AiOpen { chat: c, .. } if *c == chat)) {
             self.ai.session = Session::Failed(format!("not connected to {}", self.label));
@@ -2428,6 +2504,16 @@ impl App {
         match self.ai.chats.iter().position(|c| matches!(c.session, Session::Ready(s) if s == id)) {
             // What a followed agent just did moves the editor, once its event is in.
             Some(i) => {
+                // Auto-review: the agent's word waits for its reviewer; the reviewer's rounds
+                // and sign-off go to the agent it reviews.
+                if let AiEvent::Finished(f) = &event {
+                    if let Some(t) = self.ai_review_hold(i, id, f) {
+                        return t;
+                    }
+                }
+                if let AiEvent::Review(r) = event {
+                    return self.ai_review_event(i, r);
+                }
                 let finished = matches!(event, AiEvent::Finished(_));
                 let t = self.ai_as(i, |a| a.ai_event(id, event));
                 // Said by the agent being looked at: ask now (otherwise once it is tabbed to).
@@ -2488,6 +2574,8 @@ impl App {
             }
         }
         match event {
+            // Taken before (`ai_review_event`).
+            AiEvent::Review(_) => {}
             AiEvent::Started { model, effort } => {
                 ai.model = Some(model);
                 ai.running_effort = effort;
@@ -3886,6 +3974,70 @@ mod tests {
         assert!(a.ai.shown() && a.focus == Focus::Ai && a.ai.input.is_empty());
     }
 
+    /// Auto-review: an agent on its own branch says it is done; the user is not asked yet. A
+    /// reviewer is opened under it, its round goes to the agent, the agent's next `done` wakes
+    /// it, and its sign-off brings up the question, with what the review came to. Skipping
+    /// ends the reviewer and asks at once.
+    #[test]
+    fn auto_review_holds_the_finish_until_the_reviewer_signs_off() {
+        let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), ..Default::default() });
+        let mut a = chatting();
+        a.ai.chats[0].auto.level = "low".into();
+        say(&mut a, "add a sum");
+        // Not on a branch: nothing to review, asked as before.
+        event(&mut a, 7, done());
+        assert!(a.ai.accepting && a.ai.chats.len() == 1);
+        key(&mut a, "esc");
+        say(&mut a, "go on");
+        let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
+        event(&mut a, 7, AiEvent::Work(work));
+        event(&mut a, 7, done());
+        // Held: a reviewer is starting, under it, with nib's brief and the level's prompt.
+        assert!(!a.ai.accepting && a.ai.finished.is_none() && a.ai.auto.under_review());
+        assert_eq!(stage::state_of(&a.ai.chats[0]), ("under review".to_string(), stage::Tone::Review));
+        assert_eq!(a.ai.chats.len(), 2);
+        let r = &a.ai.chats[1];
+        assert!(r.auto.reviews == Some(a.ai.chats[0].key) && a.ai.chats[0].auto.reviewer == Some(r.key));
+        assert!(r.prompt.text().contains("Scrutiny: low") && r.queued.as_deref().is_some_and(|b| b.contains("add a sum") && b.contains("Added sum()")));
+        assert_eq!(a.ai.cur, 0, "the agent stays shown");
+        let req = opening(&a).expect("the reviewer starts");
+        let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::AiOpened { id: 8 }) });
+        assert!(matches!(a.ai.chats[1].session, Session::Ready(8)));
+        // Its round goes to the agent, which answers; still under review.
+        event(&mut a, 8, AiEvent::Review(nib_proto::AiReview::Sent { round: 1, message: "(nib: nib's auto-reviewer reviewed your work: round 1 …)".into(), threads: 2, open: 2 }));
+        let c = &a.ai.chats[0];
+        assert!(c.auto.under_review() && c.auto.rounds == 1 && c.busy);
+        assert!(c.turns.iter().any(|t| t.who == Who::User && t.text.contains("auto-reviewer reviewed your work")));
+        assert_eq!(stage::state_of(c).0, "answering the review · round 1");
+        // Done again: the reviewer is woken (told it is its last look at low), not the user asked.
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, done());
+        assert!(!a.ai.accepting && a.ai.chats[1].turns.last().is_some_and(|t| t.text.contains("answered round 1") && t.text.contains("last look")));
+        // Signed off: asked now, with the summary.
+        event(&mut a, 8, AiEvent::Review(nib_proto::AiReview::Approved { note: "Fine now.".into(), threads: 2, open: 0 }));
+        assert!(a.ai.accepting && a.ai.finished.is_some() && !a.ai.auto.under_review());
+        assert_eq!(a.ai.auto.summary().unwrap(), "Auto-reviewed (low): signed off after 1 round · 2 threads · 2 accepted · 0 open");
+        let json = a.ai_state_json();
+        assert_eq!(json["chats"][0]["review"]["reviewer"], 1);
+        assert_eq!(json["chats"][1]["review"]["reviews"], 0);
+        // Sent back to work and done again: a new review by the same reviewer; skipping it asks
+        // at once and ends the reviewer.
+        key(&mut a, "esc");
+        say(&mut a, "one more thing");
+        event(&mut a, 7, done());
+        assert!(a.ai.auto.under_review() && a.ai.auto.rounds == 0 && a.ai.chats.len() == 2);
+        let _ = a.update(Message::Ai(Msg::ReviewSkip));
+        assert!(a.ai.accepting && a.ai.chats.len() == 1 && a.ai.auto.reviewer.is_none());
+        assert!(a.ai.auto.summary().unwrap().starts_with("Auto-review (low) skipped by you"));
+        // Ending an agent ends its reviewer.
+        key(&mut a, "esc");
+        say(&mut a, "again");
+        event(&mut a, 7, done());
+        assert_eq!(a.ai.chats.len(), 2);
+        let _ = a.ai_kill(0);
+        assert!(a.ai.chats.iter().all(|c| c.auto.reviews.is_none()));
+    }
+
     #[test]
     fn an_agent_on_its_own_branch_is_seen_in_the_diff_tab_and_landed_on_accept() {
         let (accept, see) = if cfg!(target_os = "macos") { ("cmd+enter", "cmd+d") } else { ("ctrl+enter", "ctrl+d") };
@@ -4916,11 +5068,13 @@ mod tests {
             worktree_per_feature: false,
             cloud_models: true,
             image_zoom_delay: 2.0,
+            review: nib_editor::config::ReviewConfig { level: "high".into(), prompt: Some("Tests first.".into()), ..Default::default() },
         };
         let mut p = Panel::new(cfg.clone());
         p.open = true;
         let q = p.for_another_machine();
         assert!(!q.wpf, "WPF stays off");
+        assert!(q.review.level == "high" && q.review_prompt.text().trim() == "Tests first." && q.chats[0].auto.level == "high", "auto-review too");
         assert!(q.open && !q.pick_model && q.cloud_models);
         assert_eq!(q.last, Some((AiAgent::Codex, Some("m1".into()))));
         assert_eq!((q.last_effort.as_deref(), q.last_prompt.as_str()), (Some("low"), "Be terse."));

@@ -219,6 +219,29 @@ impl App {
                 call.ok(json!({ "following": on }));
                 t
             }
+            "ai.review" => {
+                // The shown agent's auto-review: its level, skip it, show the reviewer (or the
+                // agent the shown reviewer reviews), or the user's review prompt.
+                use super::ai::Msg;
+                let msg = match call.str_arg("do").unwrap_or_default() {
+                    "level" => Msg::ReviewLevel(call.str_arg("level").unwrap_or_default().to_string()),
+                    "skip" => Msg::ReviewSkip,
+                    "show" => Msg::ReviewShow,
+                    "prompt" => {
+                        let text = call.str_arg("text").unwrap_or_default().to_string();
+                        let t = self.ai_review_prompt_set(text);
+                        call.ok(json!({}));
+                        return t;
+                    }
+                    other => {
+                        call.err(format!("ai review: level LEVEL, skip, show or prompt TEXT, not {other:?}"));
+                        return Task::none();
+                    }
+                };
+                let t = self.handle(Message::Ai(msg));
+                call.ok(json!({}));
+                t
+            }
             "ai.sub" => {
                 // One sub-agent of the shown agent by itself (its step id), or the whole chat.
                 let Some(id) = call.req.get("id").and_then(Value::as_str).map(str::to_string) else {
@@ -247,10 +270,10 @@ impl App {
                 let off = call.req.get("off").and_then(Value::as_bool).unwrap_or(false);
                 let skills = call.req.get("skills").and_then(Value::as_bool).unwrap_or(false);
                 let side = match call.str_arg("side") {
-                    Some(s) => match [Side::Terminal, Side::Skills, Side::Prompt].into_iter().find(|x| x.name() == s || (s == "prompt" && *x == Side::Prompt)) {
+                    Some(s) => match [Side::Terminal, Side::Skills, Side::Prompt, Side::Review].into_iter().find(|x| x.name() == s || (s == "prompt" && *x == Side::Prompt)) {
                         Some(x) => x,
                         None => {
-                            call.err("ai side needs one of: terminal, skills, system");
+                            call.err("ai side needs one of: terminal, skills, system, auto-review");
                             return Task::none();
                         }
                     },

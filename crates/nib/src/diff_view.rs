@@ -320,7 +320,7 @@ where
                     put(renderer, s, 2 * ncols + 5, th.dim);
                 }
                 Row::Note { text, .. } => put(renderer, (*text).to_string(), 2 * ncols + 5, th.dim),
-                Row::Talk { kind, text, .. } => {
+                Row::Talk { kind, text, comment, .. } => {
                     // A card under the code: tinted, with a bar down its left side.
                     let x = bounds.x + (2 * ncols + 5) as f32 * cw;
                     let card = Rectangle { x, width: (bounds.x + bounds.width - x - cw).max(0.0), ..band };
@@ -332,7 +332,16 @@ where
                         Talk::Settled | Talk::Hint => th.dim,
                         Talk::Body | Talk::Reply | Talk::Draft => th.foreground,
                     };
-                    put(renderer, text.clone(), 2 * ncols + 7, color);
+                    // A thread's head starts with how it stands: open, or accepted by whom.
+                    match text.split_once(" · ").filter(|_| comment.is_some() && matches!(kind, Talk::Head | Talk::Settled)) {
+                        Some((stands, rest)) => {
+                            let chip = if stands == "open" { th.warn } else { th.diff_add };
+                            let n = stands.chars().count();
+                            put(renderer, stands.to_string(), 2 * ncols + 7, chip);
+                            put(renderer, format!(" · {rest}"), 2 * ncols + 7 + n, color);
+                        }
+                        None => put(renderer, text.clone(), 2 * ncols + 7, color),
+                    }
                 }
                 Row::Line { file, hunk, line, old, new } => {
                     let Some(l) = self.files.get(*file).and_then(|f| f.hunks.get(*hunk)).and_then(|h| h.lines.get(*line)) else {

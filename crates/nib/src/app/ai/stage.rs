@@ -63,6 +63,8 @@ pub(super) enum Tone {
     Paused,
     Idle,
     Failed,
+    /// It said it is done and its auto-reviewer has its work.
+    Review,
 }
 
 fn file_name(path: &str) -> &str {
@@ -150,6 +152,11 @@ pub(super) fn state_of(c: &Chat) -> (String, Tone) {
     }
     if c.compacting {
         return ("compacting".into(), Tone::Working);
+    }
+    // Said it is done; its reviewer (or it, answering a round) is at it.
+    if c.auto.under_review() {
+        let what = if c.auto.answering { "answering the review" } else { "under review" };
+        return (match c.auto.rounds { 0 => what.to_string(), n => format!("{what} · round {n}") }, Tone::Review);
     }
     if !c.busy {
         // Its turn is over, but a sub-agent it sent to the background still works.
@@ -511,7 +518,15 @@ impl App {
     /// The next (or previous) agent in the list.
     pub(in crate::app) fn ai_cycle(&mut self, back: bool) {
         let n = self.ai.chats.len();
-        self.ai_select(if back { (self.ai.cur + n - 1) % n } else { (self.ai.cur + 1) % n });
+        let mut i = self.ai.cur;
+        // Reviewers are reached from their agent's row, not by cycling.
+        for _ in 0..n {
+            i = if back { (i + n - 1) % n } else { (i + 1) % n };
+            if self.ai.chats[i].auto.reviews.is_none() {
+                break;
+            }
+        }
+        self.ai_select(i);
     }
 
     /// Another agent beside the ones there are: a blank one with the assistant and model picked
@@ -575,6 +590,25 @@ impl App {
             let stop = self.ai_follow_stop(true);
             return Task::batch([stop, self.ai_kill(i)]);
         }
+        // Its reviewer goes with it.
+        if let Some(j) = c.auto.reviewer.and_then(|k| self.ai.chats.iter().position(|x| x.key == k)) {
+            let key = c.key;
+            self.ai.chats[i].auto.reviewer = None;
+            let t = self.ai_kill(j);
+            let Some(i) = self.ai.chats.iter().position(|x| x.key == key) else { return t };
+            return Task::batch([t, self.ai_kill(i)]);
+        }
+        // A reviewer ended while the agent it reviews waits on it: the user is asked now.
+        if let Some(k) = c.auto.reviews {
+            if let Some(r) = self.ai.chats.iter().position(|x| x.key == k) {
+                self.ai.chats[r].auto.reviewer = None;
+                if self.ai.chats[r].auto.under_review() {
+                    let t = self.ai_review_skip(r);
+                    return Task::batch([t, self.ai_kill(i)]);
+                }
+            }
+        }
+        let c = &self.ai.chats[i];
         let (key, agent, model) = (c.key, c.agent, c.chosen.clone());
         // The daemon thaws a frozen one before it ends it.
         let mut sessions: Vec<_> = c.retired.into_iter().chain(c.switching.as_ref().map(|s| s.0)).collect();
@@ -744,6 +778,7 @@ impl App {
             Tone::Paused => th.warn,
             Tone::Idle => th.dim,
             Tone::Failed => BAD,
+            Tone::Review => th.agent_review,
         }
     }
 
@@ -751,6 +786,11 @@ impl App {
     /// A command as the shell would split it, `nib ctl` / `nib ai` in nib's colour.
     fn ai_command_spans(&self, command: &str, fg: Color) -> Spans<'static> {
         ink::command(command).into_iter().map(|(t, k)| span(t.to_string()).color(self.ai_ink(k, fg))).collect()
+    }
+
+    /// The auto-review's magnifying glass, `size` square, in `color`.
+    pub(super) fn ai_magnifier<'a>(&self, color: Color, size: f32) -> Element<'a, Message> {
+        svg(self.icons.magnifier.clone()).width(size).height(size).style(move |_, _| iced::widget::svg::Style { color: Some(color) }).into()
     }
 
     /// The theme colour for a piece of the agent's terminal; `fg` for plain text.
@@ -1001,6 +1041,46 @@ impl App {
         Some(col.padding(Padding { bottom: 4.0, ..Padding::ZERO }).into())
     }
 
+    /// Agent `c`'s auto-reviewer, indented under its row like a sub-agent: its level and round,
+    /// what it is doing; a click shows its chat.
+    fn ai_reviewer_row(&self, c: &Chat) -> Option<Element<'_, Message>> {
+        let j = self.ai.chats.iter().position(|r| Some(r.key) == c.auto.reviewer)?;
+        let r = &self.ai.chats[j];
+        let th = &self.theme;
+        let (fg, dim, mono, cur_bg, accent, color) = (th.foreground, th.dim, self.face.font, th.current_line, th.accent, th.agent_review);
+        let none = text::Wrapping::None;
+        let (state, tone) = state_of(r);
+        let state = match &c.auto.end {
+            _ if c.auto.under_review() => state,
+            Some(super::review::End::Approved(_)) => "signed off".to_string(),
+            Some(super::review::End::Limit) => "out of rounds".to_string(),
+            Some(super::review::End::Skipped) => "skipped".to_string(),
+            None => state,
+        };
+        let round = match c.auto.rounds { 0 => String::new(), n => format!("· round {n}") };
+        let status = row![text(state).size(10).color(self.ai_tone(tone)).wrapping(none), text(round).size(10).color(dim).wrapping(none), space::horizontal()].spacing(4).align_y(Alignment::Center);
+        let model = r.chosen.clone().or_else(|| r.model.clone()).unwrap_or_else(|| r.agent.map_or("", AiAgent::name).to_string());
+        let mut body = column![
+            row![self.ai_magnifier(color, 10.0), text(format!("review · {}", c.auto.level)).size(11).color(fg).wrapping(none), text(clip(&model, 16)).size(9).color(dim).wrapping(none)].spacing(5).align_y(Alignment::Center),
+            status,
+        ]
+        .spacing(1);
+        let doing = self.ai_preview(r);
+        if !doing.is_empty() {
+            body = body.push(container(text(clip(&doing.replace('\n', "  "), 40)).size(10).font(mono).color(dim).wrapping(none)).clip(true));
+        }
+        let on = j == self.ai.cur;
+        let edge = if on { accent } else { Color::TRANSPARENT };
+        let rule = container(space::horizontal().width(0)).width(2).height(Length::Fill).style(move |_| container::Style::default().background(Color { a: 0.7, ..color }));
+        let row = row![rule, container(body).padding([3, 8]).width(Length::Fill)].height(Length::Shrink);
+        let b = button(row)
+            .on_press(Message::Ai(Msg::Select(j)))
+            .padding(Padding { left: 16.0, right: 6.0, top: 1.0, bottom: 1.0 })
+            .width(Length::Fill)
+            .style(move |_, _| button::Style { background: on.then(|| cur_bg.into()), border: Border { color: edge, width: 1.0, radius: 2.0.into() }, ..Default::default() });
+        Some(container(b).padding(Padding { bottom: 4.0, ..Padding::ZERO }).into())
+    }
+
     /// Above a sub-agent's thread: whose it is, and the way back to the whole chat.
     fn ai_thread_bar(&self, id: &str) -> Element<'_, Message> {
         let th = &self.theme;
@@ -1077,6 +1157,10 @@ impl App {
         let none = text::Wrapping::None;
         let mut list = column![];
         for (i, c) in ai.chats.iter().enumerate() {
+            // A reviewer shows under the agent it reviews.
+            if c.auto.reviews.is_some() {
+                continue;
+            }
             let (state, tone) = state_of(c);
             let color = self.ai_tone(tone);
             let name = c.agent.map_or("new agent", AiAgent::name);
@@ -1106,17 +1190,22 @@ impl App {
             ]
             .spacing(3);
             let on = i == ai.cur;
-            // Done by its own word, waiting for the user to accept: green.
+            // Done by its own word, waiting for the user to accept: green. Under review: the
+            // review's colour.
             let done = c.finished.is_some();
-            let edge = if done { OK } else if on { accent } else { Color::TRANSPARENT };
+            let review = c.auto.under_review();
+            let edge = if done { OK } else if review { th.agent_review } else if on { accent } else { Color::TRANSPARENT };
             let b = button(body).on_press(Message::Ai(Msg::Select(i))).padding([7, 10]).width(Length::Fill).style(move |_, _| button::Style {
                 background: on.then(|| cur_bg.into()),
-                border: Border { color: edge, width: if done { 2.0 } else { 1.0 }, radius: 2.0.into() },
+                border: Border { color: edge, width: if done || review { 2.0 } else { 1.0 }, radius: 2.0.into() },
                 ..Default::default()
             });
             list = list.push(b);
             if let Some(subs) = self.ai_sub_rows(i, c) {
                 list = list.push(subs);
+            }
+            if let Some(r) = self.ai_reviewer_row(c) {
+                list = list.push(r);
             }
             list = list.push(self.hrule());
         }
@@ -1270,14 +1359,14 @@ impl App {
         let tab = |side: Side| {
             let on = self.ai.drawer == Some(side);
             let msg = Msg::Side(if on { None } else { Some(side) });
-            let set = side == Side::Prompt && !self.ai.prompt.text().trim().is_empty();
+            let set = (side == Side::Prompt && !self.ai.prompt.text().trim().is_empty()) || (side == Side::Review && self.ai.auto.level != "off" && self.ai.auto.reviews.is_none());
             let label = if set { format!("{} •", side.name()) } else { side.name().to_string() };
             button(text(label).size(11).color(if on { fg } else { dim })).on_press(Message::Ai(msg)).padding([1, 6]).style(move |_: &iced::Theme, _: button::Status| button::Style {
                 border: Border { color: if on { accent } else { divider }, width: 1.0, radius: 3.0.into() },
                 ..Default::default()
             })
         };
-        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), self.ai_wpf_switch()].spacing(8).align_y(Alignment::Center).into()
+        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), tab(Side::Review), self.ai_wpf_switch()].spacing(8).align_y(Alignment::Center).into()
     }
 
     /// WPF: worktree-per-feature, filled while on. A switch, not a pane: the fill sets
@@ -1331,6 +1420,84 @@ impl App {
             _ => "Used from the first message; new agents start with the last one used.",
         };
         column![title, self.hrule(), container(editor).padding(8).height(Length::Fill), container(text(note).size(11).color(dim)).padding(Padding { left: 10.0, right: 10.0, top: 0.0, bottom: 8.0 })].into()
+    }
+
+    /// The auto-review pane: the shown agent's level, how its review stands, the user's review
+    /// prompt (every agent's), and what the level asks of the reviewer.
+    fn ai_review_pane(&self) -> Element<'_, Message> {
+        let th = &self.theme;
+        let (dim, fg, divider, accent, sel, panel, color) = (th.dim, th.foreground, th.divider, th.accent, th.selection, th.panel, th.agent_review);
+        let ai = &self.ai;
+        let small = |s: String, c: Color| text(s).size(11).color(c);
+        let key = |label: &'static str, color: Color, msg: Msg| {
+            button(text(label).size(11).color(color)).on_press(Message::Ai(msg)).padding([1, 6]).style(move |_: &iced::Theme, _: button::Status| button::Style {
+                border: Border { color, width: 1.0, radius: 3.0.into() },
+                ..Default::default()
+            })
+        };
+        let mut col = column![].spacing(8).padding([8, 10]);
+        // A reviewer: whose work, and the way there.
+        if let Some(of) = ai.auto.reviews.and_then(|k| ai.chats.iter().find(|c| c.key == k)) {
+            let name = agent_name(of).unwrap_or_else(|| "an agent".to_string());
+            col = col
+                .push(row![self.ai_magnifier(color, 14.0), small(format!("This is the auto-reviewer of {name} ({}).", of.auto.level), fg)].spacing(6).align_y(Alignment::Center))
+                .push(row![key("show its agent", accent, Msg::ReviewShow), key("skip the review", th.warn, Msg::ReviewSkip)].spacing(8));
+            let title = self.ai_pane_title("auto-review".to_string());
+            return column![title, self.hrule(), scrollable(col).style(crate::theme::scrollbar).height(Length::Fill)].into();
+        }
+        let levels: Vec<String> = nib_editor::config::REVIEW_LEVEL_NAMES.iter().map(|s| s.to_string()).collect();
+        let level = ai.auto.level.clone();
+        let pick = pick_list(levels, Some(level.clone()), |l| Message::Ai(Msg::ReviewLevel(l)))
+            .text_size(11)
+            .padding([2, 8])
+            .style(move |_: &iced::Theme, _| pick_list::Style { text_color: fg, placeholder_color: dim, handle_color: dim, background: Color::TRANSPARENT.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() } })
+            .menu_style(move |_: &iced::Theme| iced::overlay::menu::Style { background: panel.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() }, text_color: fg, selected_text_color: Color::WHITE, selected_background: sel.into(), shadow: Default::default() });
+        col = col.push(row![small("this agent".into(), dim), pick, small("(new agents start with the last one picked)".into(), dim)].spacing(8).align_y(Alignment::Center));
+        let cfg = &ai.review;
+        let who = match (cfg.agent.as_deref(), cfg.model.as_deref()) {
+            (None, None) => "the same assistant and model as the agent".to_string(),
+            (a, m) => format!("{} {}", a.unwrap_or("the agent's assistant"), m.unwrap_or("")).trim().to_string(),
+        };
+        col = col.push(small(format!("Reviewer: {who} ([ai.review] agent / model / effort in config.toml)."), dim));
+        // How its review stands.
+        let stands = if ai.auto.under_review() {
+            Some(format!("Under review{}: you are asked once the reviewer signs off.", match ai.auto.rounds { 0 => String::new(), n => format!(", round {n}") }))
+        } else {
+            ai.auto.summary()
+        };
+        if let Some(s) = stands {
+            let mut r = row![self.ai_magnifier(color, 12.0), small(s, fg)].spacing(6).align_y(Alignment::Center);
+            if ai.auto.reviewer.is_some() {
+                r = r.push(key("show the reviewer", accent, Msg::ReviewShow));
+            }
+            if ai.auto.under_review() {
+                r = r.push(key("skip", th.warn, Msg::ReviewSkip));
+            }
+            col = col.push(r.wrap());
+        } else if level != "off" {
+            col = col.push(small("When this agent says it is done (on a branch of its own), a reviewer reads its plan and changes first, and goes back and forth with it until it signs off. Then you are asked.".into(), dim));
+        }
+        let editor = iced::widget::text_editor(&ai.review_prompt)
+            .placeholder("What you want a reviewer to look for, in every project, e.g. “Behaviour and tests matter; don't insist on libraries or idioms.”")
+            .on_action(|a| Message::Ai(Msg::ReviewPrompt(a)))
+            .font(self.face.font)
+            .size(12)
+            .padding(8)
+            .height(160)
+            .style(move |_: &iced::Theme, status| {
+                let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+                iced::widget::text_editor::Style { background: Color::TRANSPARENT.into(), border: Border { color: if focused { accent } else { divider }, width: 1.0, radius: 3.0.into() }, placeholder: dim, value: fg, selection: sel }
+            });
+        col = col.push(small("YOUR REVIEW PROMPT · every agent, every level ([ai.review] prompt)".into(), dim)).push(editor);
+        if let Some(p) = cfg.level_prompt(&level) {
+            let own = cfg.levels.get(&level).and_then(|l| l.prompt.as_ref()).is_some();
+            let whose = if own { "yours" } else { "nib's" };
+            col = col
+                .push(small(format!("WHAT {} ASKS · {whose}, at most {} round(s) · change it in [ai.review.levels.{level}]", level.to_uppercase(), cfg.level_rounds(&level)), dim))
+                .push(container(text(p).size(11).color(dim)).padding(8).width(Length::Fill).style(move |_| container::Style { border: Border { color: divider, width: 1.0, radius: 3.0.into() }, ..Default::default() }));
+        }
+        let title = self.ai_pane_title(format!("auto-review · before you are asked to accept {}'s work", self.ai_name()));
+        column![title, self.hrule(), scrollable(col).style(crate::theme::scrollbar).height(Length::Fill)].into()
     }
 
     /// The thinking dropdown: the levels the shown agent's assistant has, and its own default.
@@ -1422,6 +1589,25 @@ impl App {
                 selected_background: sel.into(),
                 shadow: Default::default(),
             });
+        // Its auto-review (or, a reviewer, the agent it reviews): a click goes to the other.
+        if ai.auto.reviewer.is_some() || ai.auto.reviews.is_some() {
+            let color = match &ai.auto.end {
+                _ if ai.auto.under_review() || ai.auto.reviews.is_some() => th.agent_review,
+                Some(super::review::End::Approved(_)) => OK,
+                Some(_) => th.warn,
+                None => dim,
+            };
+            let label = match (ai.auto.reviews.is_some(), ai.auto.rounds) {
+                (true, _) => "its agent".to_string(),
+                (false, 0) => "review".to_string(),
+                (false, n) => format!("round {n}"),
+            };
+            let glass = row![self.ai_magnifier(color, 12.0), text(label).size(11).color(color)].spacing(4).align_y(Alignment::Center);
+            head = head.push(button(glass).on_press(Message::Ai(Msg::ReviewShow)).padding([1, 6]).style(move |_: &iced::Theme, _: button::Status| button::Style {
+                border: Border { color, width: 1.0, radius: 3.0.into() },
+                ..Default::default()
+            }));
+        }
         head = head.push(self.ai_side_tabs());
         if let Some(effort) = self.ai_effort_pick() {
             head = head.push(effort);
@@ -1745,6 +1931,15 @@ impl App {
                     });
                     mark(emoji("✅"), card.into())
                 }
+                (Who::Review, _) => {
+                    let color = th.agent_review;
+                    let blocks = Blocks::new(&ai.feed_sel, shown, i, sel_bg);
+                    let card = container(with_copy(plain_block(&blocks, &t.text, 12.0, fg, Length::Shrink), i, true))
+                        .padding([4, 10])
+                        .width(Length::Fill)
+                        .style(move |_| container::Style { background: Some(Color { a: 0.08, ..color }.into()), border: Border { color, width: 1.0, radius: 3.0.into() }, ..Default::default() });
+                    mark(self.ai_magnifier(color, 13.0), card.into())
+                }
                 (Who::Note, _) | (Who::Step, None) => container(text(t.text.as_str()).size(11).color(dim)).center_x(Length::Fill).into(),
                 (Who::User, _) => {
                     let blocks = Blocks::new(&ai.feed_sel, shown, i, bubble_sel);
@@ -2040,6 +2235,19 @@ impl App {
             col = col.push(part("FOUND", found));
         }
         col = col.push(part("DONE", &f.did));
+        if let Some(summary) = ai.auto.summary() {
+            let color = if matches!(ai.auto.end, Some(super::review::End::Approved(_))) { th.agent_review } else { th.warn };
+            let mut body = column![row![self.ai_magnifier(color, 12.0), text(summary).size(12).color(color)].spacing(6).align_y(Alignment::Center)].spacing(2);
+            if let Some(super::review::End::Approved(note)) = &ai.auto.end {
+                if !note.is_empty() {
+                    body = body.push(text(format!("the reviewer: {note}")).size(12).color(fg));
+                }
+            }
+            if ai.auto.open > 0 {
+                body = body.push(text(format!("{} open thread(s) are yours to settle: Review ({}) shows them", ai.auto.open, if cfg!(target_os = "macos") { "⌘D" } else { "ctrl+D" })).size(11).color(dim));
+            }
+            col = col.push(column![text("AUTO-REVIEW").size(10).color(dim), body].spacing(1));
+        }
         let mac = cfg!(target_os = "macos");
         let (end_key, keep_key, send_key, see_key) = if mac { ("⌘↵", "⌥⌘↵", "⌘⇧↵", "⌘D") } else { ("ctrl+↵", "ctrl+alt+↵", "ctrl+⇧↵", "ctrl+D") };
         // On its own branch: accepting lands it.
@@ -2165,6 +2373,7 @@ impl App {
                     Side::Skills => timed("ai_drawer", || self.ai_drawer()),
                     Side::Terminal => timed("ai_terminal", || self.ai_terminal()),
                     Side::Prompt => self.ai_prompt_pane(),
+                    Side::Review => self.ai_review_pane(),
                 };
                 row![feed, self.vrule(), container(side).width(Length::FillPortion(4)).height(Length::Fill)]
             }
