@@ -156,7 +156,7 @@ enum Pending {
     /// The review of agent `id`'s work, read or just changed.
     DiffReview { id: nib_proto::AiId },
     /// Landing agent `id`'s branch on its base.
-    WorkLand { id: nib_proto::AiId },
+    WorkLand { id: nib_proto::AiId, keep: bool },
     /// The plan of agent `id` (as of `AiWork::plan` = `stamp`), for the diff tab.
     DiffPlan { id: nib_proto::AiId, stamp: u64 },
     /// Re-read of an open file that changed on disk (git, an agent, anything outside nib).
@@ -1139,7 +1139,7 @@ impl App {
             (Pending::Blame { gen }, result) => self.on_blame(gen, result),
             (Pending::Diff { scope, epoch }, result) => self.on_diff(scope, epoch, result),
             (Pending::DiffGit, result) => self.on_diff_git(result),
-            (Pending::WorkLand { id }, result) => self.on_diff_landed(id, result),
+            (Pending::WorkLand { id, keep }, result) => self.on_diff_landed(id, keep, result),
             (Pending::DiffReview { id }, result) => self.on_diff_review(id, result),
             (Pending::DiffPlan { id, stamp }, result) => self.on_diff_plan(id, stamp, result),
             (Pending::GitRun { action }, result) => self.on_git_ran(action, result),
@@ -2427,6 +2427,38 @@ impl App {
         let x = if n < 2 { 0.0 } else { self.tab_slot().min(n - 1) as f32 / (n - 1) as f32 };
         let to = operation::scrollable::RelativeOffset { x: Some(x), y: None };
         operate(operation::scrollable::snap_to(iced::advanced::widget::Id::from(TAB_STRIP_ID), to))
+    }
+
+    /// A button for one of the few things that answer a question (land, send back): `label`, then
+    /// its key. `filled`: the one to press, in `color` with dark text; else outlined in it.
+    /// `on` `None`: it can't be pressed now, and is dim.
+    fn act_button<'a>(&self, label: String, key: &str, color: Color, filled: bool, on: Option<Message>) -> Element<'a, Message> {
+        let th = &self.theme;
+        let live = on.is_some();
+        let color = if live { color } else { th.dim };
+        let ink = if filled && live { th.background } else { color };
+        let body = row![
+            text(label).size(13).color(ink),
+            text(key.to_string()).size(11).font(crate::fonts::mono()).color(Color { a: 0.75, ..ink }),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        let fill = filled && live;
+        let mut b = button(body).padding([5, 14]).style(move |_, status| {
+            let hover = matches!(status, button::Status::Hovered) && live;
+            let bg = if fill {
+                Some(Color { a: if hover { 0.85 } else { 1.0 }, ..color }.into())
+            } else if hover {
+                Some(Color { a: 0.12, ..color }.into())
+            } else {
+                None
+            };
+            button::Style { background: bg, text_color: ink, border: Border { color, width: 1.0, radius: 4.0.into() }, ..Default::default() }
+        });
+        if let Some(m) = on {
+            b = b.on_press(m);
+        }
+        b.into()
     }
 
     fn hint<'a>(&self, key: &str, what: &'a str) -> Element<'a, Message> {

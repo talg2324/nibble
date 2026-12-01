@@ -869,14 +869,14 @@ pub fn diff_targets(sessions: &Shared) -> Vec<(AiId, DiffTarget)> {
 }
 
 /// Land session `id`'s branch on its base (`work::land`): succeeded, and what to tell the user.
-pub fn land(sessions: &Shared, id: AiId, root: &Path, message: &str) -> (bool, String) {
+pub fn land(sessions: &Shared, id: AiId, root: &Path, message: &str, keep: bool) -> (bool, String) {
     let found = {
         let s = sessions.lock().unwrap();
         s.mail.clone().zip(s.meta.get(&id).map(|m| m.id_name.clone()))
     };
     let Some((dir, agent)) = found else { return (false, "no such agent".to_string()) };
     let Some(trees) = sessions.lock().unwrap().trees.clone() else { return (false, "no NIBDIR on this machine: there are no work trees to land".to_string()) };
-    match work::land(&dir, &agent, root, &trees, message) {
+    match work::land(&dir, &agent, root, &trees, message, keep) {
         Ok(out) => {
             // Its branch is gone: the client hears so.
             mail::report(&dir, &agent, &mail::Report::Work);

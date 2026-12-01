@@ -354,14 +354,15 @@ impl App {
                 self.ai_accept_diff()
             }
             "ai.accept" => {
-                // The shown agent said its job is done: accept (it is ended), or keep it.
+                // The shown agent said its job is done: accept (it is ended, or with `keep` goes on), or not yet.
                 if !self.ai_finished_shown() {
                     call.err("the shown agent hasn't said its job is done");
                     return Task::none();
                 }
                 let yes = call.req.get("yes").and_then(Value::as_bool).unwrap_or(false);
-                call.ok(json!({ "accepted": yes }));
-                self.ai_accept(yes)
+                let keep = yes && call.req.get("keep").and_then(Value::as_bool).unwrap_or(false);
+                call.ok(json!({ "accepted": yes, "keep": keep }));
+                if keep { self.ai_accept_keep() } else { self.ai_accept(yes) }
             }
             "drop" => {
                 // As if files were dragged onto the tree's folder `dir` or onto the agents chat.

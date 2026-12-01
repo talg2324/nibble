@@ -135,10 +135,13 @@ pub enum Request {
     /// Land the branch of agent `id` on the branch it left, as one commit with `message`
     /// (`git merge --squash`), then remove its work tree and branch -> `GitRan`. When it cannot
     /// (the base moved and the two conflict, the project is on another branch, something is
-    /// staged), nothing is changed and `output` says why.
+    /// staged), nothing is changed and `output` says why. `keep`: the agent goes on, its work
+    /// tree and branch kept, the branch moved onto what landed.
     WorkLand {
         id: AiId,
         message: String,
+        #[serde(default)]
+        keep: bool,
     },
     /// The review of agent `id`'s work: the comments on it, each put back on the lines it is
     /// about where those moved -> `Review`.

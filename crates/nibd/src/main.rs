@@ -453,8 +453,8 @@ impl State {
                         Ok((review, None)) => Response::Review(review),
                         Err(e) => return Err(RpcError::new(ErrorKind::BadRequest, e)),
                     },
-                    Request::WorkLand { id, message } => {
-                        let (ok, output) = ai::land(&ai, id, &root, &message);
+                    Request::WorkLand { id, message, keep } => {
+                        let (ok, output) = ai::land(&ai, id, &root, &message, keep);
                         Response::GitRan { ok, output }
                     }
                     Request::GitRun { op } => {

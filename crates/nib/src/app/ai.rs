@@ -192,6 +192,9 @@ pub struct Chat {
     finished: Option<AiFinished>,
     /// The accept dialog is up for it (it is shown, and finished).
     accepting: bool,
+    /// What nib has to tell it (its work was landed and it goes on), put in front of the user's
+    /// next message to it rather than costing a turn of its own.
+    note: Option<String>,
     /// Pictures pasted into the message being written.
     images: Vec<Pic>,
     /// How hard its model thinks: one of its assistant's `efforts`; `None`: the assistant's own.
@@ -295,6 +298,7 @@ impl Chat {
         self.drop_session_state();
         self.plans.clear();
         self.finished = None;
+        self.note = None;
     }
 
     /// The key of the plan it asks to have approved, if that is what it asks.
@@ -914,6 +918,10 @@ pub enum Msg {
     Revise,
     /// Accept the shown agent's word that its job is done, ending it (`true`), or go back to it.
     Accept(bool),
+    /// Land (accept) the shown agent's work, and keep it: the chat goes on.
+    AcceptKeep,
+    /// Send the review comments not sent yet on the shown agent's work back to it, instead.
+    AcceptSend,
     /// Put that question away and show the agent's work in the diff tab.
     AcceptDiff,
     /// Paste was pressed in the panel (the message box, the pull field, a plan comment): what
@@ -1284,6 +1292,21 @@ impl App {
         self.ai.chats.iter().any(|c| matches!(c.session, Session::Ready(s) if s == id) && c.finished.is_some())
     }
 
+    /// What the agent with session `id` said when it said its job is done, if it did.
+    pub(super) fn ai_finished_of(&self, id: AiId) -> Option<AiFinished> {
+        self.ai.chats.iter().find(|c| matches!(c.session, Session::Ready(s) if s == id))?.finished.clone()
+    }
+
+    /// Its work was taken and it goes on: no longer done, and `note` goes in front of the user's
+    /// next message to it. Its name, if it is still there.
+    pub(super) fn ai_set_note(&mut self, id: AiId, note: String) -> Option<String> {
+        let c = self.ai.chats.iter_mut().find(|c| matches!(c.session, Session::Ready(s) if s == id))?;
+        c.finished = None;
+        c.accepting = false;
+        c.note = Some(note);
+        Some(stage::agent_name(c).unwrap_or_else(|| c.agent.map_or("the agent", AiAgent::name).to_string()))
+    }
+
     /// Bring the agent with session `id` to the front of the agents tab. `false`: it is gone.
     pub(super) fn ai_show_session(&mut self, id: AiId) -> bool {
         let Some(i) = self.ai.chats.iter().position(|c| matches!(c.session, Session::Ready(s) if s == id)) else { return false };
@@ -1459,6 +1482,8 @@ impl App {
             Msg::Revise => return self.ai_revise(),
             Msg::Pick(q, o) => return self.ai_pick_answer(q, o),
             Msg::Accept(yes) => return self.ai_accept(yes),
+            Msg::AcceptKeep => return self.ai_accept_keep(),
+            Msg::AcceptSend => return self.ai_accept_send(),
             Msg::AcceptDiff => return self.ai_accept_diff(),
             Msg::Clip(Clip::Text(s)) => {
                 let s = s.replace("\r\n", "\n");
@@ -2087,6 +2112,7 @@ impl App {
                 "own": ai.form.own.get(i),
             })).collect::<Vec<_>>() })),
             "accepting": ai.accepting,
+            "note": ai.note,
             "images": ai.images.iter().map(|p| json!({ "width": p.width, "height": p.height, "bytes": p.png.len() })).collect::<Vec<_>>(),
             "current": ai.cur,
             "fold": ai.fold,
@@ -2588,6 +2614,11 @@ impl App {
             0 => text.clone(),
             1 => format!("{text}\n[1 image]").trim().to_string(),
             n => format!("{text}\n[{n} images]").trim().to_string(),
+        };
+        // What nib had to tell it goes first, and shows in the chat as it was said.
+        let (text, shown) = match self.ai.note.take() {
+            Some(note) => (format!("{note}\n\n{text}"), format!("{note}\n\n{shown}")),
+            None => (text, shown),
         };
         self.ai.turns.push(Turn::new(Who::User, shown));
         // A message is to the agent: its whole chat again.
@@ -3729,7 +3760,7 @@ mod tests {
     fn an_agent_on_its_own_branch_is_seen_in_the_diff_tab_and_landed_on_accept() {
         let (accept, see) = if cfg!(target_os = "macos") { ("cmd+enter", "cmd+d") } else { ("ctrl+enter", "ctrl+d") };
         let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()\nand a test".into(), ..Default::default() });
-        let landing = |a: &App| a.pending.iter().find_map(|(id, p)| matches!(p, Pending::WorkLand { id: 7 }).then_some(*id));
+        let landing = |a: &App| a.pending.iter().find_map(|(id, p)| matches!(p, Pending::WorkLand { id: 7, .. }).then_some(*id));
         let mut a = chatting();
         say(&mut a, "add a sum");
         let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
@@ -3758,6 +3789,48 @@ mod tests {
         let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::GitRan { ok: true, output: "abc1234 Added sum() and a test\nlanded nib/feat/sum on main".into() }) });
         assert!(!a.ai.chats.iter().any(|c| matches!(c.session, Session::Ready(7))), "the agent is ended");
         assert!(a.diff_branch(7).is_none());
+    }
+
+    /// ⌥⌘↵ on a finished agent's question lands its branch and keeps it: the agent stays, is no
+    /// longer done, and hears that it was landed with the user's next message (no turn of its
+    /// own). With review comments written and not sent, ⌘⇧↵ there sends them back instead.
+    #[test]
+    fn a_finished_agent_can_be_landed_and_kept_or_sent_its_review_comments() {
+        let (keep, send, see) = if cfg!(target_os = "macos") { ("cmd+alt+enter", "cmd+shift+enter", "cmd+d") } else { ("ctrl+alt+enter", "ctrl+shift+enter", "ctrl+d") };
+        let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), ..Default::default() });
+        let landing = |a: &App| a.pending.iter().find_map(|(id, p)| matches!(p, Pending::WorkLand { id: 7, keep: true }).then_some(*id));
+        let mut a = chatting();
+        say(&mut a, "add a sum");
+        let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
+        event(&mut a, 7, AiEvent::Work(work));
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, done());
+        assert!(a.ai.accepting);
+        key(&mut a, keep);
+        let req = landing(&a).expect("asked to land, keeping it");
+        let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::GitRan { ok: true, output: "abc1234 Added sum()\nlanded nib/feat/sum on main; it goes on from there".into() }) });
+        assert!(matches!(a.ai.session, Session::Ready(7)) && a.ai.chats.len() == 1, "kept");
+        assert!(a.ai.finished.is_none() && !a.ai.accepting && !a.ai.busy, "not done, and not sent a turn");
+        assert!(a.diff_branch(7).is_some(), "its branch is still there");
+        let note = a.ai.note.clone().expect("a note waits for the next message");
+        assert!(note.contains("abc1234 Added sum()") && note.contains("main"), "{note}");
+        say(&mut a, "now a product");
+        let last = a.ai.turns.last().unwrap();
+        assert!(last.text.starts_with("(nib: the user landed your branch") && last.text.ends_with("now a product"), "{}", last.text);
+        assert!(a.ai.note.is_none());
+
+        // Done again, with a comment written on its work and not sent: ⌘⇧↵ sends it.
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, done());
+        key(&mut a, see);
+        assert_eq!(a.diff_json()["scope"], "agent:7");
+        a.diff.review.comments.push(nib_proto::ReviewComment { id: "c1".into(), body: "name it product()".into(), ..Default::default() });
+        assert_eq!(a.diff_unsent(7), 1);
+        assert!(a.ai_show_session(7));
+        a.ai.accepting = true;
+        key(&mut a, send);
+        assert!(!a.ai.accepting);
+        assert!(a.pending.values().any(|p| matches!(p, Pending::DiffReview { id: 7 })), "the review is sent");
     }
 
     /// Two agents on branches of their own both say they are done; one is landed. The other,

@@ -400,14 +400,20 @@ impl App {
         }
     }
 
-    /// Keys while the accept dialog is up: ⌘↵ accepts the job as done and ends the agent, ⌘D
-    /// shows its work, Esc puts the question away. Anything else puts it away too, and is not
-    /// used up (`None`): it goes on to the chat, so typing back to the agent loses nothing.
+    /// Keys while the accept dialog is up: ⌘↵ accepts the job as done (lands it) and ends the
+    /// agent, ⌥⌘↵ lands it and keeps the agent, ⌘⇧↵ sends the review comments not sent yet back
+    /// instead, ⌘D shows its work, Esc puts the question away. Anything else puts it away too,
+    /// and is not used up (`None`): it goes on to the chat, so typing back to the agent loses
+    /// nothing.
     pub(super) fn ai_accept_key(&mut self, chord: nib_editor::keymap::KeyChord) -> Option<Task<Message>> {
         use nib_editor::keymap::Key;
         let held = if cfg!(target_os = "macos") { chord.logo } else { chord.ctrl || chord.logo };
         if chord.key == Key::Enter && held {
-            return Some(self.ai_accept(true));
+            return Some(match (chord.shift, chord.alt) {
+                (true, _) => self.ai_accept_send(),
+                (false, true) => self.ai_accept_keep(),
+                (false, false) => self.ai_accept(true),
+            });
         }
         // ⌘D: its work as a pull request, in the diff tab (from where it can still be landed).
         if chord.key == Key::Char('d') && held {
@@ -429,7 +435,34 @@ impl App {
     /// Accept the shown agent's job as done (it is ended), or put the question away.
     pub(in crate::app) fn ai_accept(&mut self, yes: bool) -> Task<Message> {
         self.ai.accepting = false;
-        let Some(f) = self.ai.finished.clone().filter(|_| yes) else { return Task::none() };
+        if !yes {
+            return Task::none();
+        }
+        self.ai_finish(false)
+    }
+
+    /// Accept the shown agent's job as done (its branch landed), and keep it: the chat goes on.
+    pub(in crate::app) fn ai_accept_keep(&mut self) -> Task<Message> {
+        self.ai.accepting = false;
+        self.ai_finish(true)
+    }
+
+    /// Not done yet: the review comments not sent yet on the shown agent's work go back to it,
+    /// for another round.
+    pub(in crate::app) fn ai_accept_send(&mut self) -> Task<Message> {
+        let Some(id) = self.ai_shown_session() else { return Task::none() };
+        if self.diff_unsent(id) == 0 {
+            let see = if cfg!(target_os = "macos") { "⌘D" } else { "ctrl+D" };
+            return self.flash_info(format!("no review comments to send: comment on its work first ({see})"));
+        }
+        self.ai.accepting = false;
+        self.diff_review_send(id)
+    }
+
+    /// Take the shown agent's word that its job is done: land its branch if it has one, then end
+    /// it, or (`keep`) let the chat go on.
+    fn ai_finish(&mut self, keep: bool) -> Task<Message> {
+        let Some(f) = self.ai.finished.clone() else { return Task::none() };
         // Worktree-per-feature on, and some of its work is in the user's tree, where accepting
         // would leave it uncommitted: not done. It is told to move it, and goes on.
         if self.ai.wpf && !f.stray.is_empty() {
@@ -442,9 +475,17 @@ impl App {
                 return self.flash_warn(format!("not accepted: {} file(s) of its work are uncommitted in your tree; it was told to move them to its branch", f.stray.len()));
             }
         }
-        // On its own branch: the work is landed first, and the agent is ended once that worked.
+        // On its own branch: the work is landed first, and the agent is ended (or told) once
+        // that worked.
         if let Some(id) = self.ai_shown_session().filter(|id| self.diff_branch(*id).is_some()) {
-            return self.diff_land(id, &f);
+            return self.diff_land(id, &f, keep);
+        }
+        if keep {
+            // Nothing to land: its word is taken, and the chat goes on.
+            self.ai.finished = None;
+            self.ai.note = Some("(nib: the user accepted that part of your work as it is. Go on from there, and run `nib-mail done` again when the next part is done.)".to_string());
+            let name = agent_name(&self.ai).unwrap_or_else(|| self.ai_name().to_string());
+            return self.flash_info(format!("accepted; {name} keeps going"));
         }
         self.ai_kill(self.ai.cur)
     }
@@ -1957,16 +1998,17 @@ impl App {
             col = col.push(part("FOUND", found));
         }
         col = col.push(part("DONE", &f.did));
-        let chord = if cfg!(target_os = "macos") { "⌘↵" } else { "ctrl+↵" };
-        let see_chord = if cfg!(target_os = "macos") { "⌘D" } else { "ctrl+D" };
+        let mac = cfg!(target_os = "macos");
+        let (end_key, keep_key, send_key, see_key) = if mac { ("⌘↵", "⌥⌘↵", "⌘⇧↵", "⌘D") } else { ("ctrl+↵", "ctrl+alt+↵", "ctrl+⇧↵", "ctrl+D") };
         // On its own branch: accepting lands it.
-        let branch = self.ai_shown_session().and_then(|id| self.diff_branch(id));
-        let accept_label = match &branch {
+        let id = self.ai_shown_session();
+        let branch = id.and_then(|id| self.diff_branch(id));
+        let verb = match &branch {
             Some((b, base)) => {
-                col = col.push(part("BRANCH", &format!("{b}, to land on {base} as one commit")));
-                format!("land on {base} and end it · {chord}")
+                col = col.push(part("BRANCH", &format!("{b} → {base}, landed as one commit")));
+                "Land"
             }
-            None => format!("accept and end it · {chord}"),
+            None => "Accept",
         };
         // What would be left uncommitted in the user's tree.
         if !f.stray.is_empty() {
@@ -1979,19 +2021,33 @@ impl App {
             };
             col = col.push(column![text(head).size(10).color(warn), text(body).size(12).color(warn)].spacing(1));
         }
-        let see = button(text(format!("see its work · {see_chord}")).size(12).color(fg))
-            .on_press(Message::Ai(Msg::AcceptDiff))
-            .padding([3, 10])
-            .style(move |_, _| button::Style { border: Border { color: dim, width: 1.0, radius: 3.0.into() }, ..Default::default() });
-        let accept = button(text(accept_label).size(12).color(OK))
-            .on_press(Message::Ai(Msg::Accept(true)))
-            .padding([3, 10])
-            .style(|_, _| button::Style { border: Border { color: OK, width: 1.0, radius: 3.0.into() }, ..Default::default() });
-        let back = button(text("keep working · any key").size(12).color(dim))
+        // Comments written on its work and not sent: that is what you meant, most likely.
+        let unsent = id.map_or(0, |id| self.diff_unsent(id));
+        if unsent > 0 {
+            let n = if unsent == 1 { "1 review comment".to_string() } else { format!("{unsent} review comments") };
+            col = col.push(
+                column![
+                    text("NOT SENT YET").size(10).color(th.warn),
+                    text(format!("you wrote {n} on its work; landing now throws {} away", if unsent == 1 { "it" } else { "them" })).size(12).color(th.warn),
+                ]
+                .spacing(1),
+            );
+        }
+        let primary_send = unsent > 0;
+        let mut acts = row![].spacing(10).align_y(Alignment::Center);
+        if primary_send {
+            let n = if unsent == 1 { "Send 1 comment".to_string() } else { format!("Send {unsent} comments") };
+            acts = acts.push(self.act_button(n, send_key, th.accent, true, Some(Message::Ai(Msg::AcceptSend))));
+        }
+        acts = acts
+            .push(self.act_button(format!("{verb} & end"), end_key, OK, !primary_send, Some(Message::Ai(Msg::Accept(true)))))
+            .push(self.act_button(format!("{verb} & keep going"), keep_key, OK, false, Some(Message::Ai(Msg::AcceptKeep))))
+            .push(self.act_button("Review".to_string(), see_key, fg, false, Some(Message::Ai(Msg::AcceptDiff))));
+        let not_yet = button(text("not yet · esc, or type to answer it").size(12).color(dim))
             .on_press(Message::Ai(Msg::Accept(false)))
-            .padding([3, 10])
-            .style(move |_, _| button::Style { border: Border { color: dim, width: 1.0, radius: 3.0.into() }, ..Default::default() });
-        col = col.push(space().height(6)).push(row![accept, see, back].spacing(14).align_y(Alignment::Center));
+            .padding([3, 4])
+            .style(|_, _| button::Style::default());
+        col = col.push(space().height(6)).push(acts.wrap().vertical_spacing(8.0)).push(not_yet);
         let dialog = container(col).padding(16).max_width(640).style(move |_| container::Style {
             background: Some(panel.into()),
             border: Border { color: OK, width: 1.0, radius: 4.0.into() },

@@ -176,7 +176,7 @@ pub struct View {
     landing: Option<AiId>,
     /// The review of the work that shows (an agent's scope), and the `AiWork::review` it was
     /// read at.
-    review: Review,
+    pub(super) review: Review,
     review_stamp: Option<u64>,
     /// The comment being typed.
     writing: Option<Writing>,
@@ -210,6 +210,10 @@ pub enum Msg {
     Plan(PlanMsg),
     /// A group of scopes was clicked by its name (0: YOURS, 1: AGENTS): fold or unfold it.
     Fold(usize),
+    /// The send button: the open comments go back to the agent whose work shows.
+    SendReview,
+    /// A land button: accept the work that shows and end its agent, or (`true`) keep it.
+    Land(bool),
 }
 
 impl App {
@@ -362,6 +366,26 @@ impl App {
         self.request(Request::ReviewEdit { id, op }, Pending::DiffReview { id })
     }
 
+    /// Send the open comments on agent `id`'s work back to it (its work must be the one shown).
+    pub(super) fn diff_review_send(&mut self, id: AiId) -> Task<Message> {
+        self.request(Request::ReviewEdit { id, op: ReviewOp::Send }, Pending::DiffReview { id })
+    }
+
+    /// How many comments on agent `id`'s work are not resolved, and how many of those were never
+    /// sent to it. Known while its work is the one shown in the diff tab (0, 0 otherwise).
+    pub(super) fn diff_comment_counts(&self, id: AiId) -> (usize, usize) {
+        if agent_of(self.diff.scope) != Some(id) {
+            return (0, 0);
+        }
+        let open = self.diff.review.comments.iter().filter(|c| !c.resolved);
+        open.fold((0, 0), |(o, u), c| (o + 1, u + usize::from(c.round == 0)))
+    }
+
+    /// Comments on agent `id`'s work never sent to it (`diff_comment_counts`).
+    pub(super) fn diff_unsent(&self, id: AiId) -> usize {
+        self.diff_comment_counts(id).1
+    }
+
     pub(super) fn on_diff_review(&mut self, id: AiId, result: Result<Response, RpcError>) -> Task<Message> {
         if agent_of(self.diff.scope) != Some(id) {
             return Task::none();
@@ -458,8 +482,8 @@ impl App {
     }
 
     /// Land agent `id`'s branch on its base as one commit that says what `f` says; the agent is
-    /// ended when that worked (`on_diff_landed`).
-    pub(super) fn diff_land(&mut self, id: AiId, f: &nib_proto::AiFinished) -> Task<Message> {
+    /// ended when that worked (`on_diff_landed`), or (`keep`) goes on from what landed.
+    pub(super) fn diff_land(&mut self, id: AiId, f: &nib_proto::AiFinished, keep: bool) -> Task<Message> {
         if self.diff.landing.is_some() {
             return self.flash_info("a branch is being landed: one at a time");
         }
@@ -472,10 +496,10 @@ impl App {
         };
         let branch = self.diff_branch(id).map(|(b, _)| format!("\n\nBranch: {b}")).unwrap_or_default();
         let message = format!("{subject}\n\n{}{branch}", f.text());
-        self.request(Request::WorkLand { id, message }, Pending::WorkLand { id })
+        self.request(Request::WorkLand { id, message, keep }, Pending::WorkLand { id, keep })
     }
 
-    pub(super) fn on_diff_landed(&mut self, id: AiId, result: Result<Response, RpcError>) -> Task<Message> {
+    pub(super) fn on_diff_landed(&mut self, id: AiId, keep: bool, result: Result<Response, RpcError>) -> Task<Message> {
         self.diff.landing = None;
         let (ok, output) = match result {
             Ok(Response::GitRan { ok, output }) => (ok, output),
@@ -496,6 +520,9 @@ impl App {
             self.ai_show_session(id);
             return self.flash_warn(format!("not landed: {}", output.lines().next().unwrap_or("git failed")));
         }
+        if keep {
+            return self.on_diff_landed_kept(id, &output);
+        }
         self.diff.work.remove(&id);
         if agent_of(self.diff.scope) == Some(id) {
             // Its work is the project's now: what shows is what is left to commit.
@@ -506,16 +533,50 @@ impl App {
         Task::batch([flash, self.ai_end_agent(id), self.reload_clean_tabs(), self.tree_refresh(), self.diff_ask()])
     }
 
-    /// ⌘↵ in the diff tab on the work of an agent that said it is done: accept it from here.
-    fn diff_accept(&mut self) -> Task<Message> {
+    /// Landed, and the agent goes on: it is no longer done, and hears what happened with the
+    /// user's next message to it (no turn of its own). Its branch is still there, now with
+    /// nothing on top of its base, and the review of what landed is gone.
+    fn on_diff_landed_kept(&mut self, id: AiId, output: &str) -> Task<Message> {
+        let base = self.diff_branch(id).map_or("the base branch".to_string(), |(_, b)| b);
+        let commit = output.lines().next().unwrap_or_default().trim().to_string();
+        let moved = !output.contains("could not be moved");
+        let note = if moved {
+            format!(
+                "(nib: the user landed your branch on {base} as one commit ({commit}). Your branch now starts from it, in the same work tree: go on there, and run `nib-mail done` again when the next part is done.)"
+            )
+        } else {
+            format!(
+                "(nib: the user landed your branch on {base} as one commit ({commit}), but your branch could not be moved onto it: run `nib-work sync` in your work tree before you go on, then `nib-mail done` again when the next part is done.)"
+            )
+        };
+        let name = self.ai_set_note(id, note);
+        if agent_of(self.diff.scope) == Some(id) {
+            self.diff.review = Default::default();
+            let _ = self.diff_scope(DiffScope::Agent(id));
+        }
+        self.diff.asking = None;
+        let flash = self.flash_info(format!("landed {commit}; {} keeps going", name.unwrap_or_else(|| "the agent".into())));
+        Task::batch([flash, self.reload_clean_tabs(), self.tree_refresh(), self.diff_ask()])
+    }
+
+    /// ⌘↵ in the diff tab on the work of an agent that said it is done: accept it from here,
+    /// ending it, or (⌥⌘↵, `keep`) keeping it.
+    fn diff_accept(&mut self, keep: bool) -> Task<Message> {
         let Some(id) = agent_of(self.diff.scope) else { return Task::none() };
         if !self.ai_said_done(id) {
             return self.flash_info("this agent has not said its job is done");
         }
+        if keep {
+            // Stay here: its (now empty) work refreshes in place, and the chat goes on later.
+            let Some(f) = self.ai_finished_of(id) else { return Task::none() };
+            if self.diff_branch(id).is_some() && (!self.ai.wpf || f.stray.is_empty()) {
+                return self.diff_land(id, &f, true);
+            }
+        }
         if !self.ai_show_session(id) {
             return Task::none();
         }
-        self.ai_accept(true)
+        if keep { self.ai_accept_keep() } else { self.ai_accept(true) }
     }
 
     /// Read the plan of the agent whose work shows, if it has one that isn't the one loaded.
@@ -733,6 +794,8 @@ impl App {
                 return Task::batch([ask, Task::perform(async_sleep(POLL), move |_| Message::Diff(Msg::Poll(id)))]);
             }
             Msg::Scope(s) => return self.diff_scope(s),
+            Msg::SendReview => return self.diff_review_edit(ReviewOp::Send),
+            Msg::Land(keep) => return self.diff_accept(keep),
             Msg::Fold(g) => {
                 let open = self.diff_group_open(g);
                 if let Some(f) = self.diff.folds.get_mut(g) {
@@ -814,8 +877,8 @@ impl App {
         }
         let held = if cfg!(target_os = "macos") { chord.logo } else { chord.ctrl || chord.logo };
         if held && chord.key == Key::Enter && agent_of(self.diff.scope).is_some() {
-            // ⌘⇧↵ sends the review; ⌘↵ accepts the work.
-            return Some(if chord.shift { self.diff_review_edit(ReviewOp::Send) } else { self.diff_accept() });
+            // ⌘⇧↵ sends the review; ⌘↵ accepts the work (⌥⌘↵: and keeps the agent).
+            return Some(if chord.shift { self.diff_review_edit(ReviewOp::Send) } else { self.diff_accept(chord.alt) });
         }
         if chord.ctrl || chord.logo || chord.alt {
             return None;
@@ -1101,10 +1164,13 @@ impl App {
         .align_y(Alignment::Center);
         // What can be done here first (review an agent's work, or commit your own), then how
         // to move about.
-        let (land_key, send_key) = if cfg!(target_os = "macos") { ("⌘↵", "⌘⇧↵") } else { ("ctrl+↵", "ctrl+⇧↵") };
+        let (land_key, keep_key, send_key) = if cfg!(target_os = "macos") { ("⌘↵", "⌥⌘↵", "⌘⇧↵") } else { ("ctrl+↵", "ctrl+alt+↵", "ctrl+⇧↵") };
         let mut acts = row![].spacing(12);
+        // The answers to an agent's work, as buttons on a line of their own: send the review
+        // back, land it.
+        let mut bar = row![].spacing(8).align_y(Alignment::Center);
         if let Some(id) = agent_of(ui.scope) {
-            let open = ui.review.comments.iter().filter(|c| !c.resolved).count();
+            let (open, unsent) = self.diff_comment_counts(id);
             // The plan pane has the keys: what they do there.
             if ui.plan_shown() && ui.plan.as_ref().is_some_and(|p| p.plan.sel.is_some() || p.plan.comments.draft.is_some()) {
                 acts = acts.push(self.hint("↵", "comment on this part of the plan")).push(self.hint("⇧↑↓", "take in more")).push(self.hint("tab", "back to the changes"));
@@ -1117,20 +1183,28 @@ impl App {
             if !ui.review.comments.is_empty() {
                 acts = acts.push(self.hint("r", "reply")).push(self.hint("x", "resolve"));
             }
-            let send: Element<'_, Message> = match open {
-                0 => self.hint(send_key, "send comments to the agent"),
-                1 => self.hint(send_key, "send 1 comment to the agent"),
-                _ => row![self.hint(send_key, "send"), text(format!("{open} comments to the agent")).size(11).color(dim)].spacing(4).align_y(Alignment::Center).into(),
+            // Send: filled while there are comments it hasn't seen; outlined for ones sent before
+            // and still open; dim with none.
+            let send_label = match open {
+                0 => "Send comments to the agent".to_string(),
+                1 => "Send 1 comment to the agent".to_string(),
+                n => format!("Send {n} comments to the agent"),
             };
-            acts = acts.push(send);
+            let send_on = (open > 0).then_some(Message::Diff(Msg::SendReview));
+            bar = bar.push(self.act_button(send_label, send_key, accent, unsent > 0, send_on));
             if ui.review.since {
                 acts = acts.push(self.hint("t", if matches!(ui.scope, DiffScope::Since(_)) { "all its changes" } else { "only what changed since the review" }));
             }
-            // It said it is done: the answer can be given from here.
+            // It said it is done: the answer can be given from here. With comments not sent,
+            // sending them is the likelier answer: landing stays, dimmer.
             if ui.landing == Some(id) {
-                acts = acts.push(text("landing…").size(11).color(accent));
+                bar = bar.push(text("landing…").size(12).color(accent));
             } else if self.ai_said_done(id) {
-                acts = acts.push(self.hint(land_key, if self.diff_branch(id).is_some() { "land it" } else { "accept" }));
+                let verb = if self.diff_branch(id).is_some() { "Land" } else { "Accept" };
+                let green = if unsent > 0 { Color { a: 0.55, ..th.diff_add } } else { th.diff_add };
+                bar = bar
+                    .push(self.act_button(format!("{verb} & end"), land_key, green, false, Some(Message::Diff(Msg::Land(false)))))
+                    .push(self.act_button(format!("{verb} & keep going"), keep_key, green, false, Some(Message::Diff(Msg::Land(true)))));
             }
             acts = acts.push(self.hint("esc", "its chat"));
         } else if ui.scope == DiffScope::Everyone {
@@ -1170,6 +1244,7 @@ impl App {
         // The keys on a line of their own, folding onto more when the tab is narrow.
         let header = column![
             row![chips, space::horizontal(), branch, totals].spacing(16).align_y(Alignment::Center),
+            bar.wrap().vertical_spacing(6.0),
             acts.align_y(Alignment::Center).wrap().vertical_spacing(4.0),
             moves.align_y(Alignment::Center).wrap().vertical_spacing(4.0),
         ]

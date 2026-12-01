@@ -119,7 +119,10 @@ pub fn state(mailbox: &Path, agent: &str) -> AiWork {
 /// The record is the agent's own to write, so it is not believed: only a branch of nib's
 /// naming (`nib/…`) is merged and deleted, and only a real folder directly inside `trees`
 /// (`$NIBDIR/worktrees`) is taken for its work tree, which is removed at the end.
-pub fn land(mailbox: &Path, agent: &str, root: &Path, trees: &Path, message: &str) -> Result<String, String> {
+///
+/// `keep`: the agent goes on. Its branch is moved onto what landed (its work tree, build output
+/// and all, stays where it is), and only the review of the work that landed is let go.
+pub fn land(mailbox: &Path, agent: &str, root: &Path, trees: &Path, message: &str, keep: bool) -> Result<String, String> {
     let rec = record(mailbox, agent).ok_or("this agent has no branch to land")?;
     if !rec.branch.starts_with("nib/") {
         return Err(format!("not landed: {:?} is not a branch nib-work made (they are named nib/…)", rec.branch));
@@ -159,6 +162,17 @@ pub fn land(mailbox: &Path, agent: &str, root: &Path, trees: &Path, message: &st
             }
         }
     };
+    if keep {
+        // The branch starts again from what landed: the files are the same, nothing is lost.
+        let top = git(root, &["rev-parse", "HEAD"])?;
+        let moved = tree_git(root, &rec, &["reset", "-q", "--keep", &top]);
+        crate::review::forget(mailbox, agent);
+        let _ = git(root, &["update-ref", "-d", &crate::diff::round_ref(&rec.branch)]);
+        return Ok(match moved {
+            Ok(_) => format!("{said}\nlanded {} on {}; it goes on from there", rec.branch, rec.base),
+            Err(e) => format!("{said}\nlanded {} on {}, but its branch could not be moved onto it: {e}", rec.branch, rec.base),
+        });
+    }
     // The work is on the base now; these only tidy up. The work tree can hold gigabytes of
     // build output, which take seconds to delete: it is moved aside (instant, on the same disk)
     // and deleted on a thread of its own, so the user hears it landed without waiting for that.
@@ -649,7 +663,7 @@ mod tests {
         assert_eq!(done().1, 0);
         let f: nib_proto::AiFinished = serde_json::from_str(&mail::collect(&mailbox).last().unwrap().text).unwrap();
         assert!(f.stray.is_empty());
-        land(&mailbox, "claude-1", &root, &trees, "Add sum").unwrap();
+        land(&mailbox, "claude-1", &root, &trees, "Add sum", false).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\nmore\n");
         assert_eq!(git(&repo, &["log", "--format=%s", "-1"]).unwrap(), "Add sum");
         let _ = fs::remove_dir_all(&dir);
@@ -720,14 +734,14 @@ mod tests {
         // Something staged in the project: refused, and nothing changed.
         fs::write(repo.join("app/b.txt"), "two!\n").unwrap();
         git(&repo, &["add", "-A"]).unwrap();
-        let e = land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum").unwrap_err();
+        let e = land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum", false).unwrap_err();
         assert!(e.contains("staged"), "{e}");
         git(&repo, &["restore", "--staged", "."]).unwrap();
         // A conflict with what the base did meanwhile: refused, the project as it was.
         git(&repo, &["checkout", "-q", "--", "."]).unwrap();
         fs::write(repo.join("app/a.txt"), "one\nother\n").unwrap();
         git(&repo, &["commit", "-q", "-am", "third"]).unwrap();
-        assert!(land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum").is_err());
+        assert!(land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum", false).is_err());
         assert_eq!(git(&repo, &["status", "--porcelain"]).unwrap(), "");
         assert_eq!(fs::read_to_string(repo.join("app/a.txt")).unwrap(), "one\nother\n");
         assert!(record(&mailbox, "claude-1").is_some());
@@ -737,7 +751,7 @@ mod tests {
         git(&rec.tree, &["commit", "-q", "-am", "merged"]).unwrap();
         // The user's own unstaged change elsewhere stays theirs.
         fs::write(repo.join("app/b.txt"), "mine\n").unwrap();
-        let out = land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum\n\nAsked: a sum").unwrap();
+        let out = land(&mailbox, "claude-1", &ctx.root, &trees, "Add sum\n\nAsked: a sum", false).unwrap();
         assert!(out.contains("Add sum") && out.contains("landed nib/feat/add-sum on trunk"), "{out}");
         assert_eq!(git(&repo, &["log", "--format=%s", "-2"]).unwrap(), "Add sum\nthird");
         assert_eq!(fs::read_to_string(repo.join("app/a.txt")).unwrap(), "one\nother\nmore\n");
@@ -756,7 +770,7 @@ mod tests {
         }
         assert!(gone(), "the landed work tree was deleted");
         assert!(git(&repo, &["rev-parse", "--verify", "-q", "refs/heads/nib/feat/add-sum"]).is_err());
-        assert!(land(&mailbox, "claude-1", &ctx.root, &trees, "again").is_err());
+        assert!(land(&mailbox, "claude-1", &ctx.root, &trees, "again", false).is_err());
         // Landed: nothing is kept any more, and a branch whose work tree is gone stays gone.
         restore(&later, "claude-6", &store, "conv-7");
         assert!(record(&later, "claude-6").is_none(), "its work tree was removed");
@@ -831,19 +845,74 @@ mod tests {
         ];
         for f in &forged {
             fs::write(record_file(&mailbox, "codex-1"), serde_json::to_vec(f).unwrap()).unwrap();
-            let e = land(&mailbox, "codex-1", &repo, &trees, "forged").unwrap_err();
+            let e = land(&mailbox, "codex-1", &repo, &trees, "forged", false).unwrap_err();
             assert!(e.starts_with("not landed"), "{e}");
         }
         assert!(precious.join("thesis.txt").is_file() && git(&repo, &["rev-parse", "--verify", "-q", "keep-me"]).is_ok() && !repo.join("b.txt").exists());
         fs::write(record_file(&mailbox, "codex-1"), honest).unwrap();
 
-        let out = land(&mailbox, "codex-1", &repo, &trees, "The agent's work");
+        let out = land(&mailbox, "codex-1", &repo, &trees, "The agent's work", false);
         let ran: Vec<String> = fs::read_dir(&marks).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         let landed = fs::read_to_string(repo.join("b.txt")).ok();
         let _ = fs::remove_dir_all(&dir);
         assert!(ran.is_empty(), "landing ran what the agent's git folder says: {ran:?} ({out:?})");
         assert!(out.is_ok(), "{out:?}");
         assert_eq!(landed.as_deref(), Some("the agent's work\n"), "{out:?}");
+    }
+
+    /// Landed and kept: one commit on the base, and the agent goes on in the same work tree, its
+    /// branch now on top of what landed (nothing left to land), its build output where it was.
+    #[test]
+    fn landing_and_keeping_the_agent_moves_its_branch_onto_what_landed() {
+        let dir = std::env::temp_dir().join(format!("nibd-land-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (repo, mailbox, nibdir) = (dir.join("repo"), dir.join("mailbox"), dir.join("nibdir"));
+        for d in [&repo, &mailbox.join("outbox")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        if git(&repo, &["init", "-q", "-b", "trunk"]).is_err() {
+            return; // no git on this machine
+        }
+        for args in [&["config", "user.name", "T"][..], &["config", "user.email", "t@example.com"], &["config", "commit.gpgsign", "false"], &["config", "core.autocrlf", "false"]] {
+            git(&repo, args).unwrap();
+        }
+        fs::write(repo.join(".gitignore"), "out/\n").unwrap();
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
+        let ctx = Ctx { mailbox: mailbox.clone(), agent: "claude-1".into(), root: repo.clone(), nibdir };
+        let trees = ctx.nibdir.join("worktrees");
+        let go = |args: &[&str]| run(&ctx, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), || Ok("# Plan\n".to_string()));
+        assert_eq!(go(&["plan", "-"]).1, 0);
+        assert_eq!(go(&["start", "keep-going"]).1, 0);
+        let rec = record(&mailbox, "claude-1").unwrap();
+        fs::write(rec.dir.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&rec.tree, &["commit", "-q", "-am", "wip"]).unwrap();
+        fs::write(rec.dir.join("b.txt"), "not committed\n").unwrap();
+        fs::create_dir_all(rec.dir.join("out")).unwrap();
+        fs::write(rec.dir.join("out/build.bin"), "built\n").unwrap();
+        // The base moved on meanwhile, elsewhere.
+        fs::write(repo.join("c.txt"), "theirs\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "second"]).unwrap();
+
+        let out = land(&mailbox, "claude-1", &repo, &trees, "Part one", true).unwrap();
+        assert!(out.contains("goes on from there"), "{out}");
+        assert_eq!(git(&repo, &["log", "--format=%s", "-3"]).unwrap(), "Part one\nsecond\nfirst");
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "not committed\n");
+        // Still there, on the same branch, now at the base's top, with nothing left to land.
+        assert_eq!(record(&mailbox, "claude-1"), Some(rec.clone()));
+        assert_eq!(git(&rec.tree, &["rev-parse", "HEAD"]).unwrap(), git(&repo, &["rev-parse", "HEAD"]).unwrap());
+        assert_eq!(git(&rec.tree, &["symbolic-ref", "--short", "HEAD"]).unwrap(), rec.branch);
+        assert_eq!(git(&rec.tree, &["status", "--porcelain"]).unwrap(), "");
+        assert!(rec.dir.join("c.txt").is_file() && rec.dir.join("out/build.bin").is_file());
+        // The next part lands as a commit of its own.
+        fs::write(rec.dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&rec.tree, &["commit", "-q", "-am", "more"]).unwrap();
+        land(&mailbox, "claude-1", &repo, &trees, "Part two", false).unwrap();
+        assert_eq!(git(&repo, &["log", "--format=%s", "-2"]).unwrap(), "Part two\nPart one");
+        assert!(record(&mailbox, "claude-1").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// In a sandbox that may not write the repository's index (Codex's), carry still puts the

@@ -7,8 +7,9 @@ description: Tell the user, through nib, that the job you were given is done —
 
 When nib runs you in its agents tab, you can tell the user that the job they gave you is
 finished. Your row in their list turns green, a green summary appears in your chat, and when
-they come to you they are asked: accept (your session ends) or keep working (they write to you
-again).
+they come to you they are asked: accept and end (your branch lands and your session ends),
+accept and keep going (your branch lands and you go on in the same work tree, told so with
+their next message), send review comments back, or not yet (they write to you again).
 
 ```sh
 nib-mail done --asked "WHAT YOU WERE ASKED" [--found "WHAT YOU FOUND OUT"] --did "WHAT YOU DID"

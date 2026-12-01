@@ -132,6 +132,12 @@ What comes back:
 - **A message from the user.** The job is not finished: go on in your work tree, then run
   `nib-mail done` again.
 - **A review** (see below).
+- **A message that starts with a note that your branch was landed** (`(nib: the user landed
+  your branch on … as one commit …)`). The user took what you had and you go on: your branch
+  and work tree are still yours, and the branch now starts from what landed, so there is nothing
+  left to land yet. Do what the rest of the message asks, in the same work tree, record the
+  plan again if it changes (`nib-work plan`), and run `nib-mail done` again when that part is
+  done.
 - **A note that your branch could not be landed.** The user's branch moved on, or the two
   conflict:
 

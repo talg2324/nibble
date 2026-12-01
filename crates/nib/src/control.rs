@@ -456,9 +456,11 @@ Talk to a running nib window. Without -p/-s: $NIB_CONTROL if set, else the only 
                        a file called plan is ./plan), or (no --on) on the work as a whole
   diff reply ID TEXT   answer comment ID; diff resolve|reopen|remove ID
   diff send            send the open comments to the agent (the next round; state.diff.review)
-  ai accept|keep       the shown agent said its job is done (state.ai.chats[].finished): accept it
+  ai accept [--keep]|keep
+                       the shown agent said its job is done (state.ai.chats[].finished): accept it
                        and end the agent (on its own branch: land the branch first, as one
-                       commit; `wait` until that is done), or put the question away and keep it
+                       commit; `wait` until that is done); --keep: land it and keep the agent,
+                       its branch moved onto what landed; keep: put the question away (not yet)
   ai diff              show the shown agent's work in the Review tab (state.diff), like its pull request
   ai effort LEVEL      the shown agent's thinking level: default or one of its assistant's
                        (state.ai.efforts); taken when its session starts
@@ -685,6 +687,7 @@ fn ctl(args: &[String]) -> anyhow::Result<bool> {
         ["diff", "comment", "--on", target, text @ ..] if !text.is_empty() => json!({ "cmd": "diff.review", "what": "comment", "target": target, "body": text.join(" ") }),
         ["diff", "comment", text @ ..] if !text.is_empty() => json!({ "cmd": "diff.review", "what": "comment", "body": text.join(" ") }),
         ["ai", "accept"] => json!({ "cmd": "ai.accept", "yes": true }),
+        ["ai", "accept", "--keep"] => json!({ "cmd": "ai.accept", "yes": true, "keep": true }),
         ["ai", "keep"] => json!({ "cmd": "ai.accept", "yes": false }),
         ["ai", "diff"] => json!({ "cmd": "ai.diff" }),
         ["ai", "image", path] => json!({ "cmd": "ai.image", "path": path }),
