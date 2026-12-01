@@ -242,7 +242,7 @@ pub struct Chat {
     told: Option<String>,
     /// It said its job is done, and the user hasn't answered: outlined green in the list.
     finished: Option<AiFinished>,
-    /// The accept dialog is up for it (it is shown, and finished).
+    /// The done card's keys are live for it (it is shown, and finished).
     accepting: bool,
     /// What nib has to tell it (its work was landed and it goes on), put in front of the user's
     /// next message to it rather than costing a turn of its own.

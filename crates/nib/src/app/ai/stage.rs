@@ -425,7 +425,7 @@ impl App {
         }
     }
 
-    /// Keys while the accept dialog is up: ⌘↵ accepts the job as done (lands it) and ends the
+    /// Keys while the done card's question is up: ⌘↵ accepts the job as done (lands it) and ends the
     /// agent, ⌥⌘↵ lands it and keeps the agent, ⌘⇧↵ sends the review comments not sent yet back
     /// instead, ⌘D shows its work, Esc puts the question away. Anything else puts it away too,
     /// and is not used up (`None`): it goes on to the chat, so typing back to the agent loses
@@ -1852,11 +1852,16 @@ impl App {
             feed = feed.push(self.ai_thread_bar(id));
         }
         let ix = StepIx::of(ai);
+        // The finish not answered yet shows at the end, with what to answer (`ai_done_card`).
+        let live_done = ai.finished.as_ref().and_then(|_| ai.turns.iter().rposition(|t| t.who == Who::Done));
         for (i, t) in ai.turns.iter().enumerate() {
             if let Some(id) = thread {
                 if !t.step.as_ref().is_some_and(|s| ix.in_thread(s, id)) {
                     continue;
                 }
+            }
+            if live_done == Some(i) {
+                continue;
             }
             let parent = t.step.as_ref().and_then(|s| s.parent.as_deref());
             if thread.is_none() && t.who == Who::Step && parent != under {
@@ -1971,6 +1976,9 @@ impl App {
                 }
             };
             feed = feed.push(self.search_outline(ai.key, i, turn));
+        }
+        if let Some(card) = self.ai_done_card().filter(|_| thread.is_none()) {
+            feed = feed.push(mark(emoji("✅"), card));
         }
         if let Some(ask) = ai.ask.as_ref().filter(|a| !a.questions.is_empty()) {
             feed = feed.push(mark(emoji("❓"), self.ai_questions(ask)));
@@ -2221,10 +2229,13 @@ impl App {
         Some(container(dialog).center(Length::Fill).style(move |_| container::Style::default().background(veil)).into())
     }
 
-    /// The shown agent says its job is done: accept (it is ended) or go back to it.
-    fn ai_accept_dialog(&self) -> Option<Element<'_, Message>> {
+    /// The shown agent says its job is done: a card at the end of the chat, after its last
+    /// reply, to accept (it is ended) or go back to it. While `accepting` its keys are live
+    /// (see `ai_accept_key`); put away, its buttons still answer a click.
+    fn ai_done_card(&self) -> Option<Element<'_, Message>> {
         let ai = &self.ai;
-        let f = ai.finished.as_ref().filter(|_| ai.accepting)?;
+        let f = ai.finished.as_ref()?;
+        let live = ai.accepting;
         let th = &self.theme;
         let (dim, fg, panel) = (th.dim, th.foreground, th.panel);
         let name = agent_name(ai).unwrap_or_else(|| self.ai_name().to_string());
@@ -2293,19 +2304,22 @@ impl App {
             .push(self.act_button(format!("{verb} & end"), end_key, OK, !primary_send, Some(Message::Ai(Msg::Accept(true)))))
             .push(self.act_button(format!("{verb} & keep going"), keep_key, OK, false, Some(Message::Ai(Msg::AcceptKeep))))
             .push(self.act_button("Review".to_string(), see_key, fg, false, Some(Message::Ai(Msg::AcceptDiff))));
-        let not_yet = button(text("not yet · esc, or type to answer it").size(12).color(dim))
-            .on_press(Message::Ai(Msg::Accept(false)))
-            .padding([3, 4])
-            .style(|_, _| button::Style::default());
-        col = col.push(space().height(6)).push(acts.wrap().vertical_spacing(8.0)).push(not_yet);
-        let dialog = container(col).padding(16).max_width(640).style(move |_| container::Style {
-            background: Some(panel.into()),
-            border: Border { color: OK, width: 1.0, radius: 4.0.into() },
+        col = col.push(space().height(6)).push(acts.wrap().vertical_spacing(8.0));
+        if live {
+            let not_yet = button(text("not yet · esc, or type to answer it").size(12).color(dim))
+                .on_press(Message::Ai(Msg::Accept(false)))
+                .padding([3, 4])
+                .style(|_, _| button::Style::default());
+            col = col.push(not_yet);
+        }
+        // Its keys live: bright; put away: quieter.
+        let edge = if live { OK } else { Color { a: 0.5, ..OK } };
+        let card = container(col).padding([10, 12]).width(Length::Fill).style(move |_| container::Style {
+            background: Some(Color { a: 0.35, ..panel }.into()),
+            border: Border { color: edge, width: 1.0, radius: 6.0.into() },
             ..Default::default()
         });
-        let veil = Color { a: 0.6, ..Color::BLACK };
-        let backdrop = mouse_area(container(dialog).center(Length::Fill).style(move |_| container::Style::default().background(veil))).on_press(Message::Ai(Msg::Accept(false)));
-        Some(backdrop.into())
+        Some(card.into())
     }
 
     fn ai_step_brief(&self, s: &Step) -> String {
@@ -2382,7 +2396,7 @@ impl App {
         let content: Element<'_, Message> = if ai.fold { main.into() } else { row![timed("ai_rail", || self.ai_rail()), self.vrule(), main].into() };
         let content: Element<'_, Message> = crate::timing::Timed::new("ai_stage", content).into();
         let content: Element<'_, Message> = mouse_area(container(content).width(Length::Fill).height(Length::Fill)).on_press(Message::Ai(Msg::Focus)).into();
-        match self.ai_panic_dialog().or_else(|| self.ai_accept_dialog()) {
+        match self.ai_panic_dialog() {
             Some(dialog) => stack![content, dialog].into(),
             None => content,
         }
