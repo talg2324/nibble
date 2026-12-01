@@ -84,6 +84,10 @@ struct Turn {
     /// Pictures `md` shows (files on the daemon's side), by the URL written in the reply.
     /// `None`: asked for, not here (yet), or not readable.
     images: HashMap<String, Option<PreviewImage>>,
+    /// A user turn's pictures (pasted in nib, or sent from the Claude app).
+    pictures: Vec<iced::widget::image::Handle>,
+    /// A user turn sent from the Claude app or claude.ai/code (Remote Control), not from nib.
+    elsewhere: bool,
     step: Option<Step>,
     /// A reply streaming in: when it was last parsed whole, and whether text came since that
     /// `md` only has appended as it came (see `on_reply_text`).
@@ -99,7 +103,7 @@ const REPARSE: Duration = Duration::from_millis(100);
 impl Turn {
     /// A turn shown as written: no Markdown parsed, no step.
     fn new(who: Who, text: String) -> Turn {
-        Turn { who, text, md: markdown::Content::new(), math: Default::default(), images: Default::default(), step: None, parsed: None, stale: false }
+        Turn { who, text, md: markdown::Content::new(), math: Default::default(), images: Default::default(), pictures: Vec::new(), elsewhere: false, step: None, parsed: None, stale: false }
     }
 
     /// More of a streaming reply: `t` was just added to `text`. True: it was only appended to
@@ -261,6 +265,17 @@ pub struct Chat {
     pub(super) dropped: HashMap<String, String>,
     /// Its auto-review, or the one it does as a reviewer (`review`).
     auto: review::Auto,
+    /// Remote Control (Claude Code), as the daemon last said; `None`: never on in this chat.
+    remote: Option<nib_proto::AiRemote>,
+    /// Turned on while its session was starting: goes out once it is ready.
+    remote_pending: bool,
+}
+
+impl Chat {
+    /// Remote Control is on (or on its way): the switch shows on.
+    pub(super) fn remote_on(&self) -> bool {
+        self.remote.as_ref().is_some_and(|r| matches!(r.state, nib_proto::AiRemoteState::Connecting | nib_proto::AiRemoteState::Connected)) || self.remote_pending
+    }
 }
 
 /// What the pane beside an agent's steps shows.
@@ -966,6 +981,8 @@ pub enum Msg {
     Switch,
     /// Worktree-per-feature on (`true`) or off: the WPF switch in the header.
     Wpf(bool),
+    /// Remote Control on or off for the shown agent (Claude Code only).
+    Remote(bool),
     /// Show this assistant's models in the dropdown.
     Tab(AiAgent),
     /// Chat with this one now, with this model (`None`: the one it's set up with).
@@ -1399,6 +1416,16 @@ impl App {
         (self.ctl_decides() && unasked(mode) > unasked(self.ai.mode)).then_some("only the user lets an agent do more without asking: not through nib ctl (a --headless nib takes it)")
     }
 
+    /// Why Remote Control is not turned on or off for the shown agent by a control client: it is
+    /// Claude Code's, and on lets the agent be driven from elsewhere, which is the user's to allow
+    /// in a window a person sits at. Off is anybody's.
+    pub(super) fn ai_remote_refused(&self, on: bool) -> Option<&'static str> {
+        if self.ai.agent != Some(AiAgent::Claude) {
+            return Some("Remote Control is for Claude Code agents");
+        }
+        (on && self.ctl_decides()).then_some("only the user turns Remote Control on: not through nib ctl (a --headless nib takes it)")
+    }
+
     /// The shown agent's place in the list.
     pub(super) fn ai_current(&self) -> usize {
         self.ai.cur
@@ -1557,6 +1584,7 @@ impl App {
                 return self.ai_save_choice();
             }
             Msg::Wpf(on) => return self.ai_set_wpf(on),
+            Msg::Remote(on) => return self.ai_set_remote(on),
             Msg::Saved(Some(why)) => return self.flash_warn(format!("couldn't save to config.toml: {why}")),
             Msg::Saved(None) => {}
             Msg::Setup(agent) => return self.ai_setup(agent, false),
@@ -1838,6 +1866,33 @@ impl App {
         });
         let save = Task::perform(async move { nib_editor::Config::save_ai_wpf(on).err().map(|e| format!("{e:#}")) }, |e| Message::Ai(Msg::Saved(e)));
         Task::batch([flash, save])
+    }
+
+    /// Remote Control on or off for the shown agent: the daemon is told (or, while the session
+    /// starts, once it is ready), keeps it with the conversation, and says how it goes
+    /// (`AiEvent::Remote`).
+    pub(in crate::app) fn ai_set_remote(&mut self, on: bool) -> Task<Message> {
+        if self.ai.agent != Some(AiAgent::Claude) {
+            return self.flash_info("Remote Control is for Claude Code agents");
+        }
+        match self.ai.session {
+            Session::Ready(id) => {
+                self.notify(ClientNotify::AiRemote { id, on });
+                self.ai.remote_pending = false;
+            }
+            // Not running (yet): on with its next session.
+            _ => {
+                self.ai.remote_pending = on;
+                if !on {
+                    self.ai.remote = None;
+                }
+            }
+        }
+        self.flash_info(if on {
+            "Remote Control on: this agent is in the Claude app and on claude.ai/code too, under its name"
+        } else {
+            "Remote Control off: this agent is only in nib (the Claude app's copy is archived)"
+        })
     }
 
     /// Tell the daemon whether worktree-per-feature is on (after `Hello`, and when it changes).
@@ -2270,6 +2325,14 @@ impl App {
 
     /// For `nib ctl state`.
     pub(super) fn ai_state_json(&self) -> Value {
+        // Remote Control for one chat, for `nib ctl state`.
+        fn remote_json(c: &Chat) -> Value {
+            json!({
+                "on": c.remote_on(),
+                "state": c.remote.as_ref().map_or(if c.remote_pending { "connecting" } else { "off" }, |r| r.state.name()),
+                "message": c.remote.as_ref().and_then(|r| r.message.clone()),
+            })
+        }
         let ai = &self.ai;
         let session = match &ai.session {
             Session::None => json!("none"),
@@ -2349,6 +2412,7 @@ impl App {
             "side": ai.drawer.map_or("none", Side::name),
             "effort": ai.effort,
             "effort_running": ai.running_effort,
+            "remote": remote_json(ai),
             "efforts": self.ai_efforts(),
             "prompt": ai.prompt.text().trim_end(),
             "panic": ai.panic.as_ref().map(|(rows, _)| rows.iter().map(|(key, marked)| json!({ "chat": ai.chats.iter().position(|c| c.key == *key), "marked": marked })).collect::<Vec<_>>()),
@@ -2362,6 +2426,7 @@ impl App {
                 "finished": c.finished.as_ref().map(|f| json!({ "asked": f.asked, "found": f.found, "did": f.did, "stray": f.stray })),
                 "busy": c.busy,
                 "frozen": c.frozen,
+                "remote": remote_json(c),
                 "turns": c.turns.len(),
                 "steps": c.turns.iter().filter(|t| t.step.is_some()).count(),
                 "subagents": stage::subagents(c).iter().map(|s| stage::sub_json(c, s)).collect::<Vec<_>>(),
@@ -2550,6 +2615,9 @@ impl App {
                     let mode = self.ai.mode;
                     self.ai.told_mode = mode;
                     self.notify(ClientNotify::AiSetMode { id, mode });
+                }
+                if std::mem::take(&mut self.ai.remote_pending) {
+                    self.notify(ClientNotify::AiRemote { id, on: true });
                 }
                 if let Some(text) = self.ai.queued.take() {
                     self.ai_send_now(id, text);
@@ -2769,6 +2837,25 @@ impl App {
                 ai.mode = m;
                 ai.told_mode = m;
             }
+            AiEvent::Remote(r) => {
+                let failed = (r.state == nib_proto::AiRemoteState::Failed).then(|| r.message.clone().unwrap_or_else(|| "Remote Control could not be turned on".into()));
+                ai.remote = Some(r);
+                if let Some(why) = failed {
+                    return self.flash_warn(why);
+                }
+            }
+            // The user wrote to it from the Claude app: shown as theirs, and it is at work.
+            AiEvent::RemoteUser { text, images } => {
+                ai.busy = true;
+                ai.finished = None;
+                if text.trim() == "/clear" && images.is_empty() {
+                    let name = self.ai_name();
+                    self.ai_note(format!("Cleared from the Claude app: {name} starts over (what is shown here stays)."));
+                } else {
+                    let pictures = images.into_iter().map(|i| iced::widget::image::Handle::from_bytes(i.data)).collect();
+                    ai.turns.push(Turn { pictures, elsewhere: true, ..Turn::new(Who::User, text) });
+                }
+            }
             AiEvent::Suspended { on, error } => {
                 match error {
                     None => ai.frozen = on,
@@ -2867,17 +2954,14 @@ impl App {
         let gifs = self.ai_gif_mentions(&text).map(|e| self.flash_warn(format!("GIF not attached: {e}")));
         self.ai.clear_input();
         self.ai.error = None;
-        let shown = match self.ai.images.len() {
-            0 => text.clone(),
-            1 => format!("{text}\n[1 image]").trim().to_string(),
-            n => format!("{text}\n[{n} images]").trim().to_string(),
-        };
+        let shown = text.clone();
+        let pictures: Vec<iced::widget::image::Handle> = self.ai.images.iter().map(|p| iced::widget::image::Handle::from_bytes(p.png.clone())).collect();
         // What nib had to tell it goes first, and shows in the chat as it was said.
         let (text, shown) = match self.ai.note.take() {
             Some(note) => (format!("{note}\n\n{text}"), format!("{note}\n\n{shown}")),
             None => (text, shown),
         };
-        self.ai.turns.push(Turn::new(Who::User, shown));
+        self.ai.turns.push(Turn { pictures, ..Turn::new(Who::User, shown) });
         // A message is to the agent: its whole chat again.
         self.ai.thread = None;
         self.ai.busy = true;
@@ -4571,6 +4655,66 @@ mod tests {
         assert_eq!(a.ai_state_json()["mode"], "auto");
     }
 
+    /// Remote Control in the window: the switch, what the daemon says of it, messages sent
+    /// from the Claude app (pictures and all), and who may turn it on.
+    #[test]
+    fn remote_control_shows_what_the_phone_does() {
+        use nib_proto::{AiRemote, AiRemoteState};
+        let mut a = chatting();
+        assert_eq!(a.ai_state_json()["remote"]["state"], "off");
+        // A control client in a window a person sits at may not turn it on; off is anybody's.
+        a.ctl_input = true;
+        assert!(a.ai_remote_refused(true).is_some_and(|w| w.contains("only the user")));
+        assert!(a.ai_remote_refused(false).is_none());
+        a.ctl_input = false;
+
+        let _ = a.update(Message::Ai(Msg::Remote(true)));
+        event(&mut a, 7, AiEvent::Remote(AiRemote { state: AiRemoteState::Connecting, message: None }));
+        assert!(a.ai.remote_on());
+        event(&mut a, 7, AiEvent::Remote(AiRemote { state: AiRemoteState::Connected, message: None }));
+        let state = a.ai_state_json();
+        assert_eq!((state["remote"]["on"].as_bool(), state["remote"]["state"].as_str()), (Some(true), Some("connected")));
+        assert_eq!(state["chats"][0]["remote"]["state"], "connected");
+
+        // Typed on the phone, with a picture: the user's turn, marked, and the agent is at work.
+        let png = vec![0x89, b'P', b'N', b'G'];
+        event(&mut a, 7, AiEvent::RemoteUser { text: "what is this?".into(), images: vec![AiImage { media_type: "image/png".into(), data: png }] });
+        let t = a.ai.turns.last().unwrap();
+        assert_eq!((t.who, t.text.as_str(), t.elsewhere, t.pictures.len()), (Who::User, "what is this?", true, 1));
+        assert!(a.ai.busy);
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        // `/clear` from there: a note, not a message.
+        event(&mut a, 7, AiEvent::RemoteUser { text: "/clear".into(), images: vec![] });
+        let t = a.ai.turns.last().unwrap();
+        assert!(t.who == Who::Note && t.text.starts_with("Cleared from the Claude app"), "{:?}", t.text);
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+
+        // It can't be on (an API key, say): off again, in Claude Code's words.
+        event(&mut a, 7, AiEvent::Remote(AiRemote { state: AiRemoteState::Failed, message: Some("Remote Control requires claude.ai subscription auth.".into()) }));
+        assert!(!a.ai.remote_on());
+        assert!(a.flash.as_ref().is_some_and(|f| f.0.contains("requires claude.ai subscription auth")));
+        assert_eq!(a.ai_state_json()["remote"]["message"], "Remote Control requires claude.ai subscription auth.");
+
+        // A picture pasted in nib shows in the user's own bubble too.
+        a.ai.images.push(Pic { png: vec![1, 2, 3], width: 1, height: 1 });
+        say(&mut a, "and this one");
+        assert_eq!(a.ai.turns.iter().rev().find(|t| t.who == Who::User).map(|t| (t.pictures.len(), t.elsewhere)), Some((1, false)));
+    }
+
+    /// Turned on before the agent's session is up: it goes out once it is.
+    #[test]
+    fn remote_control_waits_for_the_session() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleAi));
+        agents(&mut a, vec![info(AiAgent::Claude, true, Some(true))]);
+        let _ = a.update(Message::Ai(Msg::Remote(true)));
+        assert!(a.ai.remote_pending && a.ai.remote_on());
+        assert_eq!(a.ai_state_json()["remote"]["state"], "connecting");
+        let req = opening(&a).expect("starts");
+        let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::AiOpened { id: 7 }) });
+        assert!(!a.ai.remote_pending, "told the daemon once the session is ready");
+    }
+
     #[test]
     fn an_agent_that_asks_leave_waits_for_enter_esc_or_words() {
         let mut a = chatting();
@@ -4656,7 +4800,7 @@ mod tests {
         assert_eq!(a.ai_state_json()["images"].as_array().map(Vec::len), Some(1));
         key(&mut a, "enter");
         assert!(a.ai.images.is_empty() && a.ai.busy, "a picture alone is a message");
-        assert_eq!(a.ai.turns.last().map(|t| t.text.as_str()), Some("[1 image]"));
+        assert_eq!(a.ai.turns.last().map(|t| (t.text.as_str(), t.pictures.len())), Some(("", 1)), "shown as the picture itself");
         let _ = a.update(Message::Ai(Msg::Clip(Clip::Text("pasted\r\ntext".into()))));
         assert_eq!(a.ai.input, "pasted\ntext");
     }

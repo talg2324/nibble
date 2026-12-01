@@ -51,6 +51,8 @@ pub struct Recorder {
     steps: HashMap<String, Instant>,
     session: Option<String>,
     pending_context: bool,
+    /// Remote Control is on for the conversation (`claude_remote`): it comes back on with it.
+    remote: bool,
 }
 
 impl Recorder {
@@ -59,7 +61,7 @@ impl Recorder {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir(root).join(format!("{}-{}-{n}.jsonl", now(), std::process::id()));
         let header = json!({ "v": 1, "agent": agent, "model": model, "root": root.to_string_lossy(), "started": now() });
-        Recorder { path, header: Some(header), text: String::new(), steps: HashMap::new(), session: None, pending_context: false }
+        Recorder { path, header: Some(header), text: String::new(), steps: HashMap::new(), session: None, pending_context: false, remote: false }
     }
 
     /// The conversation's id: what `AiHistory` lists it under, the same when it is reopened.
@@ -76,7 +78,20 @@ impl Recorder {
         let session = all.iter().rev().find(|v| v.get("session").is_some()).and_then(|v| v["session"].as_str()).map(str::to_string);
         let pending_context = all.iter().rev().find_map(|v| v.get("handoff_pending").and_then(Value::as_bool)).unwrap_or(false);
         let native = session.clone().filter(|_| !pending_context);
-        Some((Recorder { path, header: None, text: String::new(), steps: HashMap::new(), session, pending_context }, native, past))
+        let remote = all.iter().rev().find_map(|v| v.get("remote").and_then(Value::as_bool)).unwrap_or(false);
+        Some((Recorder { path, header: None, text: String::new(), steps: HashMap::new(), session, pending_context, remote }, native, past))
+    }
+
+    /// Remote Control was left on.
+    pub fn remote(&self) -> bool {
+        self.remote
+    }
+
+    /// Remote Control turned on or off: kept (with the header, if nothing was said yet).
+    pub fn set_remote(&mut self, on: bool) {
+        if std::mem::replace(&mut self.remote, on) != on && self.header.is_none() {
+            self.line(json!({ "remote": on }));
+        }
     }
 
     pub fn native_session(&self) -> Option<String> {
@@ -140,6 +155,9 @@ impl Recorder {
             if let Some(s) = &self.session {
                 let _ = writeln!(f, "{}", json!({ "session": s }));
             }
+            if self.remote {
+                let _ = writeln!(f, "{}", json!({ "remote": true }));
+            }
         }
         let _ = writeln!(f, "{v}");
     }
@@ -170,6 +188,16 @@ impl Recorder {
     }
 
     pub fn event(&mut self, e: &AiEvent) {
+        // Sent from the Claude app or claude.ai/code: the user's message all the same (it may be
+        // the first).
+        if let AiEvent::RemoteUser { text, images } = e {
+            let pictures = match images.len() {
+                0 => String::new(),
+                1 => " [1 picture]".to_string(),
+                n => format!(" [{n} pictures]"),
+            };
+            return self.user(&format!("{text}{pictures}"));
+        }
         if self.header.is_some() {
             // Nothing was asked yet: nothing to keep.
             return;
@@ -389,7 +417,7 @@ pub fn delete(root: &Path, id: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nib_proto::AiMail;
+    use nib_proto::{AiImage, AiMail};
 
     fn root(tag: &str) -> PathBuf {
         let r = std::env::temp_dir().join(format!("nibd-history-{tag}-{}", std::process::id()));
@@ -508,6 +536,23 @@ mod tests {
         assert!(all[0].at > 100, "stamped when kept");
         assert_eq!(letters(&root, "CALC.PY").len(), 1);
         assert_eq!(letters(&root, "fix-sum").len(), 2, "sender or recipient");
+        let _ = fs::remove_dir_all(dir(&root));
+    }
+
+    #[test]
+    fn remote_control_stays_with_the_conversation() {
+        let root = root("remote");
+        let mut r = Recorder::new(&root, AiAgent::Claude, None);
+        // Turned on before anything was said: kept with the header.
+        r.set_remote(true);
+        r.event(&AiEvent::RemoteUser { text: "check the tide table".into(), images: vec![AiImage { media_type: "image/png".into(), data: vec![1] }] });
+        let (back, _, past) = Recorder::resume(&root, &r.id()).unwrap();
+        assert!(back.remote());
+        assert_eq!(past.title, "check the tide table [1 picture]", "a message from the phone is the user's");
+        r.set_remote(false);
+        assert!(!Recorder::resume(&root, &r.id()).unwrap().0.remote());
+        r.set_remote(true);
+        assert!(Recorder::resume(&root, &r.id()).unwrap().0.remote(), "the last word counts");
         let _ = fs::remove_dir_all(dir(&root));
     }
 }

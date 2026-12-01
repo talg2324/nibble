@@ -12,6 +12,7 @@
 //! OpenCode about every model Ollama has downloaded (an `ollama` provider), so a fresh install
 //! needs no config.
 
+use crate::claude_remote;
 use crate::history;
 use crate::mail;
 use crate::diff;
@@ -687,8 +688,8 @@ fn prime_once(exe: &Path, model: &str, root: &Path, text: &str, config: &str) ->
 enum Session {
     /// Claude Code: one process for the whole chat; messages go in on stdin.
     /// `asks`: what it asked leave for and is waiting on, by request id: the tool's input, which
-    /// goes back with a yes.
-    Stream { stdin: ChildStdin, child: Child, asks: Asks },
+    /// goes back with a yes. `link`: its messages and Remote Control (`claude_remote`).
+    Stream { stdin: ChildStdin, child: Child, asks: Asks, link: Arc<claude_remote::Link> },
     /// Codex / Grok / OpenCode: one process per message.
     PerTurn(Arc<PerTurn>),
 }
@@ -1045,6 +1046,24 @@ impl Watch {
                     }
                 }
             }
+            // The user wrote from the Claude app: it is at work on it, as on a message from nib.
+            AiEvent::RemoteUser { text, .. } => {
+                self.busy.store(true, Ordering::Relaxed);
+                let Some(shared) = self.sessions.upgrade() else { return };
+                let mut s = shared.lock().unwrap();
+                let first = s.take_task(id, text);
+                // What nib says after a message of the user's goes after this one too, as a
+                // message of nib's own (it joins the turn under way).
+                let mut notes = s.notes(id, first);
+                if let Some(context) = s.take_carry(id) {
+                    notes = format!("{context}\n\n---\n(the user's current message is the one before this){notes}");
+                }
+                if let (false, Some(Session::Stream { stdin, link, .. })) = (notes.trim().is_empty(), s.map.get_mut(&id)) {
+                    link.user(stdin, Value::from(notes.trim_start().to_string()));
+                }
+            }
+            // It can't be on (an API key, the organization): not again with the next process.
+            AiEvent::Remote(r) if r.state == nib_proto::AiRemoteState::Failed => self.rec.lock().unwrap().set_remote(false),
             // A plan it asks approval for is its plan, whether or not it also runs `nib-work plan`.
             AiEvent::Ask(ask) if ask.tool == "ExitPlanMode" && !ask.what.trim().is_empty() => {
                 let Some(s) = self.sessions.upgrade() else { return };
@@ -1071,6 +1090,66 @@ impl Watch {
 }
 
 impl Sessions {
+    /// Session `id`'s first message (from nib, or from the Claude app) is its task, and its name
+    /// from then on says what it is doing (two with the same task get a number).
+    fn take_task(&mut self, id: AiId, text: &str) -> bool {
+        let taken: Vec<String> = self.meta.iter().filter(|(other, _)| **other != id).map(|(_, m)| m.name.clone()).collect();
+        let Some(m) = self.meta.get_mut(&id).filter(|m| m.task.is_empty()) else { return false };
+        // The whole message, not its first line: that may be only `three things:`.
+        m.task = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+        let Some(base) = mail::task_name(&m.task) else { return true };
+        m.name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !taken.contains(n)).unwrap_or(base);
+        let named = AiEvent::Name(m.name.clone());
+        m.rec.lock().unwrap().event(&named);
+        let _ = m.tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id, event: named }));
+        let name = m.name.clone();
+        if let Some(Session::Stream { stdin, link, .. }) = self.map.get_mut(&id) {
+            link.renamed(stdin, &name);
+        }
+        true
+    }
+
+    /// What nib says to session `id` after the user's message: on its first (`first`), the
+    /// other agents at work and how to say it is done; and the letters that waited in its inbox.
+    /// Said after a message from nib or from the Claude app alike.
+    fn notes(&mut self, id: AiId, first: bool) -> String {
+        let mut out = String::new();
+        // An auto-reviewer changes no file and finishes with `nib-review`: none of this is for it,
+        // and it is nobody's colleague.
+        if let (true, Some(me)) = (first, self.meta.get(&id).filter(|m| m.reviews.is_none())) {
+            let others: Vec<&Meta> = self.meta.iter().filter(|(other, m)| **other != id && !m.task.is_empty() && m.reviews.is_none()).map(|(_, m)| m).collect();
+            if !others.is_empty() {
+                let list: Vec<String> = others.iter().map(|m| format!("{} ({}): {}", m.name, if m.busy.load(Ordering::Relaxed) { "working" } else { "idle" }, m.task)).collect();
+                let how = if self.wpf_off {
+                    "share this working tree right now:\n{list}\nIf you will change files, first run `nib-mail who` (it lists the files each agent changed) and write only to the agents whose files or task overlap yours, by name (nib-agent-mailbox skill). If none do, write to nobody."
+                } else {
+                    "are at work in this project right now:\n{list}\nEach changes files on a branch of its own (nib-work), so you do not share files with them. If your task may overlap theirs, run `nib-mail who` and write only to those agents, by name (nib-agent-mailbox skill)."
+                };
+                out.push_str(&format!("\n\n(nib: you are {}. Other agents {})", me.name, how.replace("{list}", &list.join("\n"))));
+            }
+            if self.mail.is_some() {
+                out.push_str(finish_hint(!self.wpf_off));
+            }
+        }
+        // Letters that waited in its inbox while it was idle come with it.
+        if let (Some(dir), Some(m)) = (&self.mail, self.meta.get(&id)) {
+            let waited = mail::said(&mail::unread(dir, &m.id_name, None));
+            if !waited.is_empty() {
+                out.push_str(&format!("\n\n(nib: mail that came while you were idle)\n{waited}"));
+            }
+        }
+        out
+    }
+
+    /// The context a change of assistant left for session `id`'s next message, once.
+    fn take_carry(&mut self, id: AiId) -> Option<String> {
+        let context = self.carry.remove(&id)?;
+        if let Some(m) = self.meta.get(&id) {
+            m.rec.lock().unwrap().context_delivered();
+        }
+        Some(context)
+    }
+
     /// Session `id` is changing `path`. If another live agent changed it before, both are told,
     /// once: they share the working tree.
     fn changed(&mut self, id: AiId, path: &str) {
@@ -1252,10 +1331,7 @@ fn route(shared: &Shared, dir: &Path, letter: mail::Letter) {
             }
             m.busy.store(true, Ordering::Relaxed);
             match s.map.get_mut(&id) {
-                Some(Session::Stream { stdin, .. }) => {
-                    let msg = serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } });
-                    let _ = writeln!(stdin, "{msg}").and_then(|_| stdin.flush());
-                }
+                Some(Session::Stream { stdin, link, .. }) => link.user(stdin, Value::from(text)),
                 // One run at a time: a letter that comes during a run starts the next one.
                 Some(Session::PerTurn(p)) if p.child.lock().unwrap().is_some() => p.mail.lock().unwrap().push(text),
                 Some(Session::PerTurn(p)) => later.push((Arc::clone(p), text)),
@@ -1569,6 +1645,11 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
         }
         s.carry.insert(id, carry);
     }
+    // Remote Control comes back on if the conversation had it on: the same session there.
+    let called = s.meta.get(&id).filter(|m| !m.task.is_empty()).map(|m| m.name.clone());
+    if let Some(Session::Stream { stdin, link, .. }) = s.map.get_mut(&id) {
+        link.started(stdin, called.as_deref());
+    }
     drop(s);
     if let Some((_, Some(session), frozen)) = old {
         if let (true, Some(pid)) = (frozen, pid(&session)) { let _ = signal_tree(pid, "CONT"); }
@@ -1663,6 +1744,9 @@ fn open_claude(exe: &Path, model: Option<&str>, tuning: &Tuning, tools: bool, mo
             "--include-partial-messages",
             // None of the user's MCP servers.
             "--strict-mcp-config",
+            // What is typed in the Claude app with Remote Control on comes out too (and so do
+            // nib's own messages: `claude_remote::read` drops those).
+            "--replay-user-messages",
         ])
         // An agent works in the mode picked; what that mode makes it ask comes to nib over
         // stdout (`can_use_tool`) and is answered on stdin. A plain chat has no tools at all.
@@ -1694,17 +1778,18 @@ fn open_claude(exe: &Path, model: Option<&str>, tuning: &Tuning, tools: bool, mo
     let asks = Asks::default();
     let reader_asks = asks.clone();
     let effort = claude_effort(tuning, root);
+    let link = Arc::new(claude_remote::Link::new(watch.rec.clone(), tx.clone(), id, root));
+    let sent = link.sent();
     thread::spawn(move || {
         let send = |event: AiEvent| {
             watch.see(id, &event);
             tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id, event })).is_ok()
         };
-        let mut turn = Turn { asks: reader_asks, effort, ..Turn::default() };
+        let mut turn = Turn { asks: reader_asks, sent, effort, ..Turn::default() };
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            // Its own id for the session: what a reopened conversation resumes.
-            if let (Some("system"), Some(sid)) = (v.get("type").and_then(Value::as_str), v.get("session_id").and_then(Value::as_str)) {
+            if let Some(sid) = claude_session(&v) {
                 watch.rec.lock().unwrap().session(sid);
             }
             for event in turn.read(&v) {
@@ -1716,7 +1801,15 @@ fn open_claude(exe: &Path, model: Option<&str>, tuning: &Tuning, tools: bool, mo
         let tail = errors.join().unwrap_or_default();
         send(AiEvent::Exit { msg: Some(tail).filter(|t| !t.is_empty()) });
     });
-    Ok(Session::Stream { stdin, child, asks })
+    Ok(Session::Stream { stdin, child, asks, link })
+}
+
+/// Claude Code's own id for the session, from a line of its stream that says it: what a reopened
+/// conversation resumes. Any `system` line has it; after a `/clear` (from the Claude app) the new
+/// one first comes on `system` / `init` (the `conversation_reset` line's `new_conversation_id` is
+/// another id, and a line or two after it still carry the old one).
+fn claude_session(v: &Value) -> Option<&str> {
+    (v.get("type").and_then(Value::as_str) == Some("system")).then(|| v.get("session_id").and_then(Value::as_str)).flatten()
 }
 
 /// Turns Claude Code's stream-json lines into `AiEvent`s.
@@ -1730,6 +1823,8 @@ struct Turn {
     limits: Vec<AiLimit>,
     /// See `Session::Stream`.
     asks: Asks,
+    /// See `claude_remote::Link::sent`.
+    sent: claude_remote::Sent,
     /// The thinking level it runs at, as far as nib can tell (`claude_effort`).
     effort: Option<String>,
     /// The steps of sub-agents running in the background: their launch came back at once, and
@@ -1773,6 +1868,10 @@ fn claude_limits(info: &Value) -> Vec<AiLimit> {
 
 impl Turn {
     fn read(&mut self, v: &Value) -> Vec<AiEvent> {
+        // Messages from elsewhere, prompts answered there, the mode, Remote Control itself.
+        if let Some(events) = claude_remote::read(v, &self.sent, &self.asks) {
+            return events;
+        }
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         match v.get("type").and_then(Value::as_str) {
             Some("system") if s(v, "subtype").as_deref() == Some("init") => {
@@ -1926,13 +2025,7 @@ impl Turn {
             }
             // The answer to `set_mode`.
             Some("control_response") => {
-                let mode = v.pointer("/response/response/mode").and_then(Value::as_str).and_then(|m| match m {
-                    "default" | "manual" => Some(AiMode::Manual),
-                    "acceptEdits" => Some(AiMode::AcceptEdits),
-                    "plan" => Some(AiMode::Plan),
-                    "auto" => Some(AiMode::Auto),
-                    _ => None,
-                });
+                let mode = v.pointer("/response/response/mode").and_then(Value::as_str).and_then(claude_remote::mode_named);
                 mode.map(AiEvent::Mode).into_iter().collect()
             }
             Some("rate_limit_event") => {
@@ -2968,52 +3061,17 @@ pub fn send(sessions: &Shared, id: AiId, text: &str, images: &[AiImage]) {
         m.rec.lock().unwrap().user(&text);
     }
     let first = s.meta.get(&id).is_some_and(|m| m.task.is_empty());
-    // Its name from then on says what it is doing (two with the same task get a number).
-    let taken: Vec<String> = s.meta.iter().filter(|(other, _)| **other != id).map(|(_, m)| m.name.clone()).collect();
-    if let Some(m) = s.meta.get_mut(&id) {
+    if let Some(m) = s.meta.get(&id) {
         m.busy.store(true, Ordering::Relaxed);
-        if first {
-            // The whole message, not its first line: that may be only `three things:`.
-            m.task = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
-            if let Some(base) = mail::task_name(&m.task) {
-                m.name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !taken.contains(n)).unwrap_or(base);
-                let named = AiEvent::Name(m.name.clone());
-                m.rec.lock().unwrap().event(&named);
-                let _ = m.tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id, event: named }));
-            }
-        }
     }
-    // An auto-reviewer changes no file and finishes with `nib-review`: none of this is for it,
-    // and it is nobody's colleague.
-    if let (true, Some(me)) = (first, s.meta.get(&id).filter(|m| m.reviews.is_none())) {
-        let others: Vec<&Meta> = s.meta.iter().filter(|(other, m)| **other != id && !m.task.is_empty() && m.reviews.is_none()).map(|(_, m)| m).collect();
-        if !others.is_empty() {
-            let list: Vec<String> = others.iter().map(|m| format!("{} ({}): {}", m.name, if m.busy.load(Ordering::Relaxed) { "working" } else { "idle" }, m.task)).collect();
-            let how = if s.wpf_off {
-                "share this working tree right now:\n{list}\nIf you will change files, first run `nib-mail who` (it lists the files each agent changed) and write only to the agents whose files or task overlap yours, by name (nib-agent-mailbox skill). If none do, write to nobody."
-            } else {
-                "are at work in this project right now:\n{list}\nEach changes files on a branch of its own (nib-work), so you do not share files with them. If your task may overlap theirs, run `nib-mail who` and write only to those agents, by name (nib-agent-mailbox skill)."
-            };
-            text.push_str(&format!("\n\n(nib: you are {}. Other agents {})", me.name, how.replace("{list}", &list.join("\n"))));
-        }
-        if s.mail.is_some() {
-            text.push_str(finish_hint(!s.wpf_off));
-        }
-    }
-    // Letters that waited in its inbox while it was idle come with it.
-    if let (Some(dir), Some(m)) = (&s.mail, s.meta.get(&id)) {
-        let waited = mail::said(&mail::unread(dir, &m.id_name, None));
-        if !waited.is_empty() {
-            text.push_str(&format!("\n\n(nib: mail that came while you were idle)\n{waited}"));
-        }
-    }
-    if let Some(context) = s.carry.remove(&id) {
-        if let Some(m) = s.meta.get(&id) { m.rec.lock().unwrap().context_delivered(); }
+    let _ = s.take_task(id, &text);
+    text.push_str(&s.notes(id, first));
+    if let Some(context) = s.take_carry(id) {
         text = format!("{context}\n\n---\nCurrent user message:\n{text}");
     }
     let text = text.as_str();
     match s.map.get_mut(&id) {
-        Some(Session::Stream { stdin, .. }) => {
+        Some(Session::Stream { stdin, link, .. }) => {
             // Pictures go in front of the text they come with.
             let content = if images.is_empty() {
                 Value::from(text)
@@ -3025,8 +3083,7 @@ pub fn send(sessions: &Shared, id: AiId, text: &str, images: &[AiImage]) {
                 blocks.push(serde_json::json!({ "type": "text", "text": text }));
                 Value::from(blocks)
             };
-            let msg = serde_json::json!({ "type": "user", "message": { "role": "user", "content": content } });
-            let _ = writeln!(stdin, "{msg}").and_then(|_| stdin.flush());
+            link.user(stdin, content);
         }
         Some(Session::PerTurn(p)) => {
             let p = Arc::clone(p);
@@ -3042,13 +3099,12 @@ pub fn send(sessions: &Shared, id: AiId, text: &str, images: &[AiImage]) {
 pub fn compact(sessions: &Shared, id: AiId, focus: Option<&str>) {
     let mut s = sessions.lock().unwrap();
     match s.map.get_mut(&id) {
-        Some(Session::Stream { stdin, .. }) => {
+        Some(Session::Stream { stdin, link, .. }) => {
             let cmd = match focus.map(str::trim).filter(|f| !f.is_empty()) {
                 Some(f) => format!("/compact {f}"),
                 None => "/compact".to_string(),
             };
-            let msg = serde_json::json!({ "type": "user", "message": { "role": "user", "content": cmd } });
-            let _ = writeln!(stdin, "{msg}").and_then(|_| stdin.flush());
+            link.user(stdin, Value::from(cmd));
         }
         Some(Session::PerTurn(p)) => {
             let p = Arc::clone(p);
@@ -3148,6 +3204,19 @@ pub fn interrupt(sessions: &Shared, id: AiId) {
             let p = Arc::clone(p);
             drop(s);
             p.stop();
+        }
+        None => {}
+    }
+}
+
+/// Remote Control on or off for chat `id` (Claude Code only), at the user's word.
+pub fn remote(sessions: &Shared, id: AiId, on: bool) {
+    let mut s = sessions.lock().unwrap();
+    match s.map.get_mut(&id) {
+        Some(Session::Stream { stdin, link, .. }) => link.set(stdin, on),
+        Some(Session::PerTurn(p)) => {
+            let remote = nib_proto::AiRemote { state: nib_proto::AiRemoteState::Failed, message: Some(format!("Remote Control is Claude Code's; {} has none", p.agent.name())) };
+            let _ = p.tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id, event: AiEvent::Remote(remote) }));
         }
         None => {}
     }
@@ -3401,6 +3470,207 @@ mod tests {
         let (_, entries) = history::load(&root, &history_id).unwrap();
         assert!(entries.iter().any(|e| matches!(e, nib_proto::AiPastEntry::User(t) if t == "Run the tests now")), "the UI/history retain the user's actual message, without injected context");
         close(&shared, new);
+        history::delete(&root, &history_id).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `/clear` typed in the Claude app (recorded): its turn ends (nib does not stay "working"),
+    /// and the conversation goes on in Claude Code's new session, which a reopen resumes.
+    #[test]
+    fn a_clear_from_the_phone_ends_its_turn_and_moves_to_the_new_session() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude-remote/slash-commands.jsonl");
+        let lines: Vec<Value> = std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let root = std::env::temp_dir().join(format!("nibd-clear-{}", std::process::id()));
+        let mut rec = history::Recorder::new(&root, AiAgent::Claude, None);
+        let mut t = Turn::default();
+        let mut got = Vec::new();
+        for v in &lines {
+            if let Some(sid) = claude_session(v) {
+                rec.session(sid);
+            }
+            let events = t.read(v);
+            if v["type"] == "conversation_reset" {
+                assert_eq!(events, [AiEvent::RemoteUser { text: "/clear".into(), images: vec![] }]);
+            }
+            got.extend(events);
+        }
+        let ends = got.iter().filter(|e| matches!(e, AiEvent::TurnDone { error: None })).count();
+        assert_eq!(ends, 2, "/compact and /clear each end their turn: {got:?}");
+        assert!(matches!(got.last(), Some(AiEvent::TurnDone { .. })), "nothing after the last end: {got:?}");
+        assert_eq!(rec.native_session().as_deref(), Some("1dca1f16-f536-43f3-89fc-10b1398d81a7"), "the new session, not the old one nor new_conversation_id");
+    }
+
+    /// A first message typed in the Claude app gets what nib says after a first message from nib:
+    /// the finish hint (worktree-per-feature's rules) and the other agents, as nib's own message.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_message_from_the_phone_gets_nibs_first_notes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nibd-remote-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("stdin.jsonl");
+        let exe = root.join("claude");
+        // On: connected, and the user's first message comes from the phone. Never contacts anything.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"subtype":"remote_control","enabled":true'*|*'"enabled":true,"subtype":"remote_control"'*)
+      echo '{{"type":"system","subtype":"bridge_state","state":"connected"}}'
+      echo '{{"type":"user","uuid":"w1","isReplay":true,"origin":{{"kind":"human"}},"message":{{"role":"user","content":"fix the tide table parser"}}}}' ;;
+  esac
+done
+"#,
+            log = log.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared: Shared = Default::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, None, &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) }, tx, exe).unwrap();
+        remote(&shared, id, true);
+        loop {
+            let msg = rx.recv_timeout(Duration::from_secs(5)).expect("the message from the phone");
+            if matches!(msg, ServerMsg::Notify(ServerNotify::AiEvent { event: AiEvent::RemoteUser { .. }, .. })) {
+                break;
+            }
+        }
+        let notes = (0..100).find_map(|_| {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let found = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["type"] == "user");
+            found.or_else(|| { thread::sleep(Duration::from_millis(20)); None })
+        });
+        let notes = notes.expect("nib says its piece after the phone's first message");
+        assert_eq!(notes["uuid"].as_str().map(str::len), Some(36), "as nib's own: its echo is dropped");
+        let text = notes.pointer("/message/content").and_then(Value::as_str).unwrap();
+        assert!(text.contains("worktree-per-feature is on") && text.contains("nib-mail done"), "{text}");
+        let s = shared.lock().unwrap();
+        assert_eq!(s.meta[&id].name, "fix-tide-table", "named after its task, as from nib");
+        assert!(s.meta[&id].busy.load(Ordering::Relaxed));
+        let history_id = s.meta[&id].rec.lock().unwrap().id();
+        drop(s);
+        close(&shared, id);
+        history::delete(&root, &history_id).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Remote Control end to end, against a stand-in for Claude Code that answers the way the
+    /// real one did (`claude_remote`): turned on, what is typed and answered in the Claude app
+    /// comes to nib, nib's own message is not shown twice, the title follows the agent's name,
+    /// and the switch comes back on with a new process (another model) and with the conversation
+    /// reopened; off is off.
+    #[cfg(unix)]
+    #[test]
+    fn remote_control_from_the_switch_to_the_phone_and_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nibd-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("stdin.jsonl");
+        let exe = root.join("claude");
+        // Never contacts anything: what nib writes is kept in `log`.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"subtype":"remote_control","enabled":true'*|*'"enabled":true,"subtype":"remote_control"'*)
+      rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+      echo '{{"type":"system","subtype":"bridge_state","state":"ready"}}'
+      printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{"session_url":"https://claude.ai/code/session_x"}}}}}}\n' "$rid"
+      echo '{{"type":"system","subtype":"bridge_state","state":"connected"}}' ;;
+    *'"type":"user"'*)
+      uuid=$(printf '%s' "$line" | sed -E 's/.*"uuid":"([^"]*)".*/\1/')
+      printf '{{"type":"user","uuid":"%s","isReplay":true,"message":{{"role":"user","content":"(nib echo)"}}}}\n' "$uuid"
+      echo '{{"type":"user","uuid":"w1","isReplay":true,"origin":{{"kind":"human"}},"message":{{"role":"user","content":"and check the moon phase"}}}}'
+      echo '{{"type":"control_request","request_id":"q1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"date"}},"tool_use_id":"t1"}}}}'
+      echo '{{"type":"control_cancel_request","request_id":"q1"}}'
+      echo '{{"type":"system","subtype":"status","status":null,"permissionMode":"plan"}}'
+      echo '{{"type":"result","subtype":"success","result":"ok"}}' ;;
+  esac
+done
+"#,
+            log = log.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = || Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) };
+        let shared: Shared = Default::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // What chat `id` heard, until (and with) the first event `last` matches.
+        let until = |id: AiId, last: &dyn Fn(&AiEvent) -> bool| {
+            let mut got = Vec::new();
+            loop {
+                let msg = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("chat {id} heard only {got:?}"));
+                if let ServerMsg::Notify(ServerNotify::AiEvent { id: of, event }) = msg {
+                    if of == id {
+                        let done = last(&event);
+                        got.push(event);
+                        if done {
+                            return got;
+                        }
+                    }
+                }
+            }
+        };
+        let connected = |e: &AiEvent| matches!(e, AiEvent::Remote(r) if r.state == nib_proto::AiRemoteState::Connected);
+        let written = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+        let requests = |subtype: &str| written().into_iter().filter(|v| v.pointer("/request/subtype").and_then(Value::as_str) == Some(subtype)).collect::<Vec<_>>();
+
+        let first = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, None, &root, dirs(), tx.clone(), exe.clone()).unwrap();
+        remote(&shared, first, true);
+        let got = until(first, &connected);
+        assert!(matches!(&got[0], AiEvent::Remote(r) if r.state == nib_proto::AiRemoteState::Connecting), "{got:?}");
+        let project = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(requests("rename_session")[0].pointer("/request/title").and_then(Value::as_str), Some(project.as_str()), "no name yet: the project");
+
+        send(&shared, first, "fix the tide table parser", &[]);
+        let got = until(first, &|e| matches!(e, AiEvent::TurnDone { .. }));
+        let mine = written().into_iter().find(|v| v["type"] == "user").unwrap();
+        assert_eq!(mine["uuid"].as_str().map(str::len), Some(36), "nib's message carries a uuid");
+        assert!(!got.iter().any(|e| matches!(e, AiEvent::RemoteUser { text, .. } if text == "(nib echo)")), "{got:?}");
+        assert!(got.contains(&AiEvent::RemoteUser { text: "and check the moon phase".into(), images: vec![] }), "{got:?}");
+        assert!(got.contains(&AiEvent::AskResolved { request: "q1".into() }), "{got:?}");
+        assert!(got.contains(&AiEvent::Mode(AiMode::Plan)), "{got:?}");
+        let pending = match shared.lock().unwrap().map.get(&first) {
+            Some(Session::Stream { asks, .. }) => asks.lock().unwrap().len(),
+            _ => usize::MAX,
+        };
+        assert_eq!(pending, 0, "the prompt answered there is not waiting in nib");
+        let name = shared.lock().unwrap().meta[&first].name.clone();
+        assert_eq!(name, "fix-tide-table");
+        let titles: Vec<String> = requests("rename_session").iter().filter_map(|v| v.pointer("/request/title").and_then(Value::as_str).map(str::to_string)).collect();
+        assert_eq!(titles.last().map(String::as_str), Some(format!("{project} · fix-tide-table").as_str()), "the title follows the name");
+        let history_id = shared.lock().unwrap().meta[&first].rec.lock().unwrap().id();
+
+        // Another model: a new process, on again by itself.
+        let second = open_ready(&shared, Some(first), AiAgent::Claude, Some("sonnet".into()), Tuning::default(), true, AiMode::Auto, None, &root, dirs(), tx.clone(), exe.clone()).unwrap();
+        until(second, &connected);
+        assert_eq!(requests("remote_control").len(), 2);
+        close(&shared, second);
+
+        // Reopened from the history tab (after nib was closed, say): on again.
+        let third = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, Some(&history_id), &root, dirs(), tx.clone(), exe.clone()).unwrap();
+        until(third, &connected);
+        assert_eq!(requests("remote_control").len(), 3);
+        assert_eq!(requests("rename_session").last().and_then(|v| v.pointer("/request/title")).and_then(Value::as_str), Some(format!("{project} · fix-tide-table").as_str()));
+
+        // Off: said, kept, and not back with the next process.
+        remote(&shared, third, false);
+        until(third, &|e| matches!(e, AiEvent::Remote(r) if r.state == nib_proto::AiRemoteState::Off));
+        // That event is nib's own word; the stand-in logs the request a moment later.
+        let off = (0..50).any(|_| {
+            let last = requests("remote_control").last().and_then(|v| v.pointer("/request/enabled").cloned());
+            last == Some(Value::Bool(false)) || { thread::sleep(Duration::from_millis(20)); false }
+        });
+        assert!(off, "off is sent: {:?}", requests("remote_control"));
+        close(&shared, third);
+        let fourth = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, Some(&history_id), &root, dirs(), tx, exe).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(requests("remote_control").len(), 4, "off stays off");
+        close(&shared, fourth);
         history::delete(&root, &history_id).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }

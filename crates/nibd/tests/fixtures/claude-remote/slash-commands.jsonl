@@ -1,0 +1,11 @@
+{"type": "system", "subtype": "status", "status": "compacting", "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "system", "subtype": "status", "status": null, "compact_result": "success", "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 32424, "post_tokens": 6306}, "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}, "parent_tool_use_id": null, "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8", "uuid": "0d6b1a8e-0d3e-4a59-9d55-1d5f0f0e7a01", "timestamp": "2026-12-01T21:25:34.183Z", "isReplay": true}
+{"type": "user", "message": {"role": "user", "content": "<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}, "parent_tool_use_id": null, "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8", "uuid": "5a3f0c1e-7f7e-4a5e-8a4f-2b9c3d4e5f60", "timestamp": "2026-12-01T21:25:21.115Z", "isReplay": true}
+{"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "result": "", "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "conversation_reset", "new_conversation_id": "51847237-0be9-4040-81ad-ed88d9992822", "trigger": "clear", "user_message_uuid": "cb240189-d469-49c3-9cbe-450af4081259", "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "system", "subtype": "background_tasks_changed", "tasks": [], "session_id": "526240aa-b11f-4cbd-8d93-de8e3ad675a8"}
+{"type": "system", "subtype": "init", "cwd": "/home/ada/tidepool", "model": "claude-haiku-5-5", "permissionMode": "default", "session_id": "1dca1f16-f536-43f3-89fc-10b1398d81a7"}
+{"type": "user", "message": {"role": "user", "content": "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"}, "parent_tool_use_id": null, "uuid": "cb240189-d469-49c3-9cbe-450af4081259", "isReplay": true, "session_id": "1dca1f16-f536-43f3-89fc-10b1398d81a7"}
+{"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "result": "", "session_id": "1dca1f16-f536-43f3-89fc-10b1398d81a7"}

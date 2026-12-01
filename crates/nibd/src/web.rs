@@ -108,7 +108,7 @@ impl Relay {
 }
 
 /// Standard base64 (as the window sends a picture), decoded. `None` if it is not that.
-fn unbase64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut acc, mut bits, mut pad) = (0u32, 0u32, 0usize);
     for b in text.bytes() {

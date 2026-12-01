@@ -38,6 +38,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+/// How tall a picture in a user's message is drawn in the chat.
+const USER_PICTURE: f32 = 120.0;
+
 const RAIL: f32 = 270.0;
 /// The mailbox's height in the rail: it keeps it however many messages there are.
 const MAIL: f32 = 320.0;
@@ -1181,8 +1184,13 @@ impl App {
                 .height(34)
                 .clip(true)
                 .style(move |_| container::Style { background: Some(panel.into()), border: Border { color: divider, width: 1.0, radius: 2.0.into() }, ..Default::default() });
+            let mut head = row![text("●").size(9).color(color), text(name).size(12).color(fg), text(clip(&model, 20)).size(10).color(dim).wrapping(none)].spacing(6).align_y(Alignment::Center);
+            // Reachable from the Claude app (Remote Control).
+            if c.remote.as_ref().is_some_and(|r| r.state == nib_proto::AiRemoteState::Connected) {
+                head = head.push(space::horizontal()).push(text("remote").size(10).color(accent).wrapping(none));
+            }
             let body = column![
-                row![text("●").size(9).color(color), text(name).size(12).color(fg), text(clip(&model, 20)).size(10).color(dim).wrapping(none)].spacing(6).align_y(Alignment::Center),
+                head,
                 text(task).size(11).color(dim).wrapping(none),
                 status,
                 preview,
@@ -1379,7 +1387,41 @@ impl App {
             });
             row![name, pill].spacing(8).align_y(Alignment::Center).into()
         };
-        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), review, self.ai_wpf_switch()].spacing(8).align_y(Alignment::Center).into()
+        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), review, self.ai_wpf_switch(), self.ai_remote_switch()].spacing(8).align_y(Alignment::Center).into()
+    }
+
+    /// Remote Control, for this agent: filled while it is reachable from the Claude app, outlined
+    /// while it connects. Claude Code only: greyed out for the others.
+    fn ai_remote_switch(&self) -> Element<'_, Message> {
+        let th = &self.theme;
+        let (fg, dim, accent, divider, panel) = (th.foreground, th.dim, th.accent, th.divider, th.panel);
+        let claude = self.ai.agent == Some(AiAgent::Claude);
+        let on = claude && self.ai.remote_on();
+        let connected = on && self.ai.remote.as_ref().is_some_and(|r| r.state == nib_proto::AiRemoteState::Connected);
+        let label = text("remote").size(11).color(if !claude { Color { a: 0.4, ..dim } } else if on { fg } else { dim });
+        let b = button(label)
+            .on_press_maybe(claude.then_some(Message::Ai(Msg::Remote(!on))))
+            .padding([1, 6])
+            .style(move |_: &iced::Theme, _: button::Status| button::Style {
+                background: connected.then(|| Color { a: 0.18, ..accent }.into()),
+                border: Border { color: if on { accent } else { Color { a: if claude { 1.0 } else { 0.4 }, ..divider } }, width: 1.0, radius: 3.0.into() },
+                ..Default::default()
+            });
+        let says = if !claude {
+            "Remote Control: Claude Code only".to_string()
+        } else {
+            match self.ai.remote.as_ref().filter(|_| on) {
+                Some(r) if r.state == nib_proto::AiRemoteState::Connected => "Remote Control on: this agent is in the Claude app and on claude.ai/code too, under its name. Off archives it there".to_string(),
+                Some(r) => format!("Remote Control: connecting{}", r.message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()),
+                None if on => "Remote Control: on with this agent's next session".to_string(),
+                None => "Remote Control: reach this agent from the Claude app and claude.ai/code, with your Claude login. It stays on with the conversation".to_string(),
+            }
+        };
+        let tip = container(text(says).size(11).color(fg))
+            .padding([4, 8])
+            .max_width(320)
+            .style(move |_| container::Style { background: Some(panel.into()), border: Border { color: divider, width: 1.0, radius: 3.0.into() }, ..Default::default() });
+        tooltip(b, tip, tooltip::Position::Bottom).into()
     }
 
     /// WPF: worktree-per-feature, filled while on. A switch, not a pane: the fill sets
@@ -2033,11 +2075,31 @@ impl App {
                 (Who::Note, _) | (Who::Step, None) => container(text(t.text.as_str()).size(11).color(dim)).center_x(Length::Fill).into(),
                 (Who::User, _) => {
                     let blocks = Blocks::new(&ai.feed_sel, shown, i, bubble_sel);
-                    let bubble = container(with_copy(plain_block(&blocks, &t.text, size, fg, Length::Shrink), i, false)).padding([6, 10]).style(move |_| container::Style {
+                    let words = with_copy(plain_block(&blocks, &t.text, size, fg, Length::Shrink), i, false);
+                    // Its pictures above what was written, as sent.
+                    let content: Element<'_, Message> = if t.pictures.is_empty() {
+                        words
+                    } else {
+                        let mut pics = row![].spacing(6);
+                        for p in &t.pictures {
+                            pics = pics.push(iced::widget::image(p.clone()).height(Length::Fixed(USER_PICTURE)).content_fit(iced::ContentFit::Contain));
+                        }
+                        let mut c = column![pics.wrap()].spacing(6);
+                        if !t.text.is_empty() {
+                            c = c.push(words);
+                        }
+                        c.into()
+                    };
+                    let bubble = container(content).padding([6, 10]).style(move |_| container::Style {
                         background: Some(sel_bg.into()),
                         border: Border { radius: 6.0.into(), ..Default::default() },
                         ..Default::default()
                     });
+                    let bubble: Element<'_, Message> = if t.elsewhere {
+                        column![bubble, text("from the Claude app").size(10).color(dim)].spacing(2).align_x(Alignment::End).into()
+                    } else {
+                        bubble.into()
+                    };
                     Element::from(row![space::horizontal().width(Length::FillPortion(1)), container(bubble).width(Length::FillPortion(5)).align_right(Length::Fill)])
                 }
                 (Who::Assistant, _) => {

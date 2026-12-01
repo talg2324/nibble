@@ -293,6 +293,18 @@ impl App {
                 call.ok(json!({ "worktree_per_feature": on }));
                 t
             }
+            "ai.remote" => {
+                // Remote Control for the shown agent: set it (`on`), or flip it. Reaching the agent
+                // from elsewhere is the user's to allow, in a window a person sits at.
+                let on = call.req.get("on").and_then(Value::as_bool).unwrap_or(!self.ai.remote_on());
+                if let Some(why) = self.ai_remote_refused(on) {
+                    call.err(why);
+                    return Task::none();
+                }
+                let t = self.handle(Message::Ai(super::ai::Msg::Remote(on)));
+                call.ok(json!({ "remote": on }));
+                t
+            }
             "ai.side" => {
                 // The pane beside the steps: `side` (terminal, skills, system; `prompt` too), or the older
                 // `skills` switch, or none (`"off": true`).

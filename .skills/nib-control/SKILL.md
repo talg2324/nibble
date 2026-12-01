@@ -87,10 +87,12 @@ command — and the answer says so:
   its plan). A no, and answers to its questions, are taken;
 - **letting an agent do more without asking** (`ai mode accept-edits`, `ai mode auto`). Less
   (`manual`, `plan`) is taken;
+- **turning Remote Control on** for an agent (`ai remote on`): it can then be driven from the
+  Claude app. Off is taken;
 - **trusting a host's key** ("Trust this host key" in the SSH panel);
 - **approving an app** (never, headless included).
 
-A headless nib you started has nobody to speak for, so it takes the first three: use one for
+A headless nib you started has nobody to speak for, so it takes the first four: use one for
 tests that need them. Nothing else turns this off: no setting, no environment variable.
 
 ## SSH connections

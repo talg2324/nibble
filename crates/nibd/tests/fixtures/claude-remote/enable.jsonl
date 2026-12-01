@@ -1,0 +1,5 @@
+{"type": "system", "subtype": "bridge_state", "state": "ready", "uuid": "1a07a01f-b4c3-4652-bed4-d72dfabe0e33", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}
+{"type": "control_response", "response": {"subtype": "success", "request_id": "nib-rc-on-3", "response": {"session_url": "https://claude.ai/code/session_01TIDEPOOLexample00000000", "connect_url": "https://claude.ai/code?environment=", "environment_id": "", "bridge_epoch": 1, "bridge_session_id": "cse_01TIDEPOOLexample00000000"}}}
+{"type": "system", "subtype": "bridge_state", "state": "connected", "bridge_epoch": 1, "uuid": "4c291ab1-f727-4546-a14b-ada20ab4ff38", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}
+{"type": "control_response", "response": {"subtype": "success", "request_id": "nib-rc-rename-3"}}
+{"type": "control_response", "response": {"subtype": "success", "request_id": "nib-rc-off-3"}}

@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "status", "status": null, "permissionMode": "acceptEdits", "uuid": "c1ca0df6-ad74-40cb-aaed-ee84d6f51074", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}
+{"type": "system", "subtype": "status", "status": null, "permissionMode": "auto", "uuid": "1c742756-da2a-409e-aa8c-d48e6a0218ea", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}
+{"type": "system", "subtype": "status", "status": null, "permissionMode": "plan", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}
+{"type": "system", "subtype": "status", "status": null, "permissionMode": "default", "session_id": "cb715f23-babf-4799-b8a4-d81481784840"}

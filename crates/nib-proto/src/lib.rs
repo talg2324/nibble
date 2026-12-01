@@ -902,6 +902,12 @@ pub enum ClientNotify {
     /// done`, `nib-work` and nib's Claude Code hook hold agents to it. Sent after `Hello` and
     /// whenever the user flips it; the daemon takes it as on until told otherwise.
     AiWorktreePerFeature { on: bool },
+    /// Remote Control, for one Claude Code chat: `on`, the session can also be reached from
+    /// the Claude app and claude.ai/code (with the user's own Claude login); off ends that. The
+    /// daemon keeps it with the conversation, and turns it on again whenever it starts the
+    /// conversation's process again (another model, a reopened conversation) ->
+    /// `AiEvent::Remote`. Other assistants: nothing happens.
+    AiRemote { id: AiId, on: bool },
     /// The answer to `ServerNotify::Web` `id`: the JSON object the control socket would have
     /// answered (`{"ok": true, …}` or `{"ok": false, "error": "…"}`).
     WebReply { id: u64, reply: String },
@@ -1228,6 +1234,50 @@ pub enum AiEvent {
     /// An auto-reviewer (`AiOpen::reviews`) sent a round or signed off: on the reviewer's own
     /// session.
     Review(AiReview),
+    /// Where Remote Control stands for the chat (`ClientNotify::AiRemote`).
+    Remote(AiRemote),
+    /// A message the user sent the chat from somewhere else (the Claude app, claude.ai/code,
+    /// with Remote Control on): its text and the pictures that came with it. The agent is at
+    /// work on it, as on one sent from nib. `/clear` sent from there is `text: "/clear"`: the
+    /// conversation starts over (nib's chat keeps what was said).
+    RemoteUser {
+        text: String,
+        #[serde(default)]
+        images: Vec<AiImage>,
+    },
+}
+
+/// Remote Control's state for one chat, as Claude Code reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AiRemote {
+    pub state: AiRemoteState,
+    /// Why it failed, in Claude Code's words; or what else it said about the connection.
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AiRemoteState {
+    /// Off: the session is only in nib.
+    Off,
+    /// Asked for, or reconnecting.
+    Connecting,
+    /// Reachable from the Claude app and claude.ai/code.
+    Connected,
+    /// It could not be turned on (`message` says why): off again.
+    Failed,
+}
+
+impl AiRemoteState {
+    /// Its name in `nib ctl`'s state.
+    pub fn name(self) -> &'static str {
+        match self {
+            AiRemoteState::Off => "off",
+            AiRemoteState::Connecting => "connecting",
+            AiRemoteState::Connected => "connected",
+            AiRemoteState::Failed => "failed",
+        }
+    }
 }
 
 /// What an auto-reviewer did with the review of the work it reviews.
