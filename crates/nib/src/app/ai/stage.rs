@@ -1365,7 +1365,21 @@ impl App {
                 ..Default::default()
             })
         };
-        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), tab(Side::Review), self.ai_wpf_switch()].spacing(8).align_y(Alignment::Center).into()
+        // Auto-review, like `thinking` and `mode`: its name, then the level in a pill; either
+        // opens its pane (the level prompts). A reviewer has no level of its own: a plain tab.
+        let review: Element<'_, Message> = if self.ai.auto.reviews.is_some() {
+            tab(Side::Review).into()
+        } else {
+            let on = self.ai.drawer == Some(Side::Review);
+            let msg = Message::Ai(Msg::Side(if on { None } else { Some(Side::Review) }));
+            let name = button(text(Side::Review.name()).size(11).color(dim)).on_press(msg.clone()).padding(0).style(|_: &iced::Theme, _: button::Status| button::Style::default());
+            let pill = button(text(self.ai.auto.level.clone()).size(11).color(fg)).on_press(msg).padding([2, 8]).style(move |_: &iced::Theme, _: button::Status| button::Style {
+                border: Border { color: if on { accent } else { divider }, width: 1.0, radius: 3.0.into() },
+                ..Default::default()
+            });
+            row![name, pill].spacing(8).align_y(Alignment::Center).into()
+        };
+        row![tab(Side::Terminal), tab(Side::Skills), tab(Side::Prompt), review, self.ai_wpf_switch()].spacing(8).align_y(Alignment::Center).into()
     }
 
     /// WPF: worktree-per-feature, filled while on. A switch, not a pane: the fill sets
@@ -1451,7 +1465,7 @@ impl App {
             .padding([2, 8])
             .style(move |_: &iced::Theme, _| pick_list::Style { text_color: fg, placeholder_color: dim, handle_color: dim, background: Color::TRANSPARENT.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() } })
             .menu_style(move |_: &iced::Theme| iced::overlay::menu::Style { background: panel.into(), border: Border { color: divider, width: 1.0, radius: 3.0.into() }, text_color: fg, selected_text_color: Color::WHITE, selected_background: sel.into(), shadow: Default::default() });
-        col = col.push(row![small("this agent".into(), dim), pick, small("(new agents start with the last one picked)".into(), dim)].spacing(8).align_y(Alignment::Center));
+        col = col.push(row![small("review scrutiny".into(), dim), pick, small("(new agents start with the last one picked)".into(), dim)].spacing(8).align_y(Alignment::Center));
         col = col.push(self.ai_reviewer_picks());
         let cfg = &ai.review;
         // How its review stands.
@@ -1496,12 +1510,9 @@ impl App {
         for (name, prompt) in nib_editor::config::REVIEW_LEVEL_NAMES[1..].iter().filter_map(|l| ai.review_prompts.get(*l).map(|p| (*l, p))) {
             let own = cfg.level_prompt_is_own(name);
             let current = name == level;
-            let mut head = row![small(format!("{} · {}", name.to_uppercase(), if own { "yours" } else { "nib's" }), if current { fg } else { dim })].spacing(8).align_y(Alignment::Center);
-            if current {
-                head = head.push(small("(this agent's)".into(), dim));
-            }
+            let mut head = row![small(name.to_uppercase(), if current { fg } else { dim })].spacing(8).align_y(Alignment::Center);
             if own {
-                head = head.push(key("reset to nib's", accent, Msg::ReviewPromptReset(name.to_string())));
+                head = head.push(key("reset", accent, Msg::ReviewPromptReset(name.to_string())));
             }
             let on = name.to_string();
             let editor = iced::widget::text_editor(prompt)
