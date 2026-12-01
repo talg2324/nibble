@@ -472,9 +472,14 @@ Talk to a running nib window. Without -p/-s: $NIB_CONTROL if set, else the only 
   ai review agent|model|effort VALUE
                        the reviewer's assistant (claude, codex, opencode), model or thinking level;
                        same: the reviewed agent's ([ai.review]; a new assistant resets the other two)
+  ai review rounds 1..5|none
+                       how many rounds the reviewer may send before you are asked anyway, at
+                       every level ([ai.review] rounds; none: no limit)
   ai review skip       skip the shown agent's review: the reviewer ends, the user is asked now
   ai review show       show the shown agent's reviewer, or the agent the shown reviewer reviews
-  ai review prompt TEXT  the user's review prompt, [ai.review] prompt (empty: none)
+  ai review prompt [--level LEVEL] TEXT
+                       the review prompt of the shown agent's level (or LEVEL: low, medium, high),
+                       [ai.review.levels.LEVEL] prompt (empty: back to nib's)
   ai wpf [on|off]      worktree-per-feature: each agent's change on a branch of its own, landed
                        as one commit (state.ai.worktree_per_feature; no argument: flip it)
   wait [SECS]          until nothing is waiting on the daemon and no server is on its way to
@@ -687,6 +692,8 @@ fn ctl(args: &[String]) -> anyhow::Result<bool> {
         ["ai", "review", what @ ("agent" | "model" | "effort"), value] => json!({ "cmd": "ai.review", "do": what, "value": if *value == "same" { None } else { Some(value) } }),
         ["ai", "review", "skip"] => json!({ "cmd": "ai.review", "do": "skip" }),
         ["ai", "review", "show"] => json!({ "cmd": "ai.review", "do": "show" }),
+        ["ai", "review", "rounds", n] => json!({ "cmd": "ai.review", "do": "rounds", "value": n }),
+        ["ai", "review", "prompt", "--level", level, rest @ ..] => json!({ "cmd": "ai.review", "do": "prompt", "level": level, "text": rest.join(" ") }),
         ["ai", "review", "prompt", rest @ ..] => json!({ "cmd": "ai.review", "do": "prompt", "text": rest.join(" ") }),
         ["ai", "effort", level] => json!({ "cmd": "ai.effort", "level": level }),
         ["ai", "system-prompt", rest @ ..] => json!({ "cmd": "ai.prompt", "text": rest.join(" ") }),

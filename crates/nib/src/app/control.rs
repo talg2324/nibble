@@ -221,11 +221,24 @@ impl App {
             }
             "ai.review" => {
                 // The shown agent's auto-review: its level, skip it, show the reviewer (or the
-                // agent the shown reviewer reviews), or the user's review prompt.
+                // agent the shown reviewer reviews), or a level's review prompt.
                 use super::ai::Msg;
                 let msg = match call.str_arg("do").unwrap_or_default() {
                     "level" => Msg::ReviewLevel(call.str_arg("level").unwrap_or_default().to_string()),
                     "skip" => Msg::ReviewSkip,
+                    "rounds" => {
+                        let to = match call.str_arg("value").unwrap_or_default() {
+                            "none" | "inf" | "∞" | "0" => Some(0),
+                            v => v.parse::<u32>().ok().filter(|n| (1..=nib_editor::config::MAX_REVIEW_ROUNDS).contains(n)),
+                        };
+                        let Some(to) = to else {
+                            call.err("ai review rounds: 1 to 5, or none");
+                            return Task::none();
+                        };
+                        let t = self.ai_review_rounds_set(to);
+                        call.ok(json!({}));
+                        return t;
+                    }
                     "show" => Msg::ReviewShow,
                     what @ ("agent" | "model" | "effort") => {
                         let value = call.str_arg("value").map(str::to_string);
@@ -241,12 +254,17 @@ impl App {
                     }
                     "prompt" => {
                         let text = call.str_arg("text").unwrap_or_default().to_string();
-                        let t = self.ai_review_prompt_set(text);
+                        let level = call.str_arg("level").map(str::to_string).unwrap_or_else(|| self.ai_review_level_shown());
+                        if !nib_editor::config::REVIEW_LEVEL_NAMES[1..].contains(&level.as_str()) {
+                            call.err(format!("ai review prompt: for low, medium or high, not {level:?}"));
+                            return Task::none();
+                        }
+                        let t = self.ai_review_prompt_set(&level, text);
                         call.ok(json!({}));
                         return t;
                     }
                     other => {
-                        call.err(format!("ai review: level LEVEL, skip, show or prompt TEXT, not {other:?}"));
+                        call.err(format!("ai review: level LEVEL, rounds N, skip, show or prompt TEXT, not {other:?}"));
                         return Task::none();
                     }
                 };

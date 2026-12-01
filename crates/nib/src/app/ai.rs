@@ -322,6 +322,14 @@ impl Side {
 /// The tool an agent hands a plan over with, to approve (Claude Code's).
 const PLAN_TOOL: &str = "ExitPlanMode";
 
+/// An editor for each level's review prompt but `off`'s, holding the user's or else nib's.
+fn review_editors(cfg: &nib_editor::config::ReviewConfig) -> std::collections::BTreeMap<String, iced::widget::text_editor::Content> {
+    nib_editor::config::REVIEW_LEVEL_NAMES[1..]
+        .iter()
+        .map(|l| (l.to_string(), iced::widget::text_editor::Content::with_text(&cfg.level_prompt(l).unwrap_or_default())))
+        .collect()
+}
+
 /// Where a plan asked about is kept in `Chat::plans`: under the step that carried it, or the
 /// request when there is no step.
 fn plan_key(ask: &AiAsk) -> &String {
@@ -607,9 +615,10 @@ pub struct Panel {
     prompt_save_seq: u64,
     /// `[ai.review]`: auto-review; its `level` is what new agents start with.
     review: nib_editor::config::ReviewConfig,
-    /// `[ai.review] prompt`, to edit in the auto-review pane.
-    review_prompt: iced::widget::text_editor::Content,
-    /// Bumped by each edit of the review prompt: a save waits until the typing stops.
+    /// Each level's prompt (`[ai.review.levels.<level>] prompt`, else nib's), to edit in the
+    /// auto-review pane.
+    review_prompts: std::collections::BTreeMap<String, iced::widget::text_editor::Content>,
+    /// Bumped by each edit of a review prompt: a save waits until the typing stops.
     review_save_seq: u64,
     /// Every agent is paused and the dialog is up: each working chat's key and whether it is
     /// marked for stopping; the row the keyboard is on.
@@ -702,7 +711,7 @@ impl Default for Panel {
             last_prompt: String::new(),
             prompt_save_seq: 0,
             review: Default::default(),
-            review_prompt: Default::default(),
+            review_prompts: Default::default(),
             review_save_seq: 0,
             panic: None,
             ticking: false,
@@ -805,7 +814,7 @@ impl Panel {
             cloud_models: cfg.cloud_models,
             image_zoom_delay: zoom_delay(cfg.image_zoom_delay),
             pick_model: cfg.pick_model, wpf: cfg.worktree_per_feature, last: last.clone(), last_effort: cfg.effort, last_prompt: cfg.prompt.unwrap_or_default(),
-            review_prompt: iced::widget::text_editor::Content::with_text(cfg.review.prompt.as_deref().unwrap_or_default()), review: cfg.review, ..Default::default() };
+            review_prompts: review_editors(&cfg.review), review: cfg.review, ..Default::default() };
         // The first chat is with the one picked last time.
         if let Some((agent, model)) = last {
             (p.chats[0].agent, p.chats[0].chosen) = (Some(agent), model);
@@ -816,6 +825,14 @@ impl Panel {
     }
 
     /// The remembered system prompt, `None` when empty.
+    /// Every level's editor into `review`: a save takes them all, so an edit in one level that a
+    /// later edit in another overtook (one `review_save_seq`) is not lost.
+    pub(super) fn take_review_editors(&mut self) {
+        for (level, editor) in &self.review_prompts {
+            self.review.set_level_prompt(level, &editor.text());
+        }
+    }
+
     /// Settings > Reload: the `[ai]` switches and the last pick take effect now (the tuning goes
     /// through `retune`). Whether WPF changed, so nibd can be told.
     pub(super) fn adopt_switches(&mut self, cfg: &nib_editor::config::AiConfig) -> bool {
@@ -824,8 +841,8 @@ impl Panel {
         if let Some(agent) = cfg.agent.as_deref().and_then(AiAgent::from_id) {
             self.last = Some((agent, cfg.model.clone()));
         }
-        if self.review.prompt != cfg.review.prompt {
-            self.review_prompt = iced::widget::text_editor::Content::with_text(cfg.review.prompt.as_deref().unwrap_or_default());
+        if self.review.levels != cfg.review.levels {
+            self.review_prompts = review_editors(&cfg.review);
             self.review_save_seq += 1;
         }
         self.review = cfg.review.clone();
@@ -1064,10 +1081,15 @@ pub enum Msg {
     /// The shown agent's auto-review level (`off`, `low`, `medium`, `high`); also what new
     /// agents start with.
     ReviewLevel(String),
-    /// An edit in the auto-review pane's prompt (`[ai.review] prompt`).
-    ReviewPrompt(iced::widget::text_editor::Action),
-    /// The review prompt was last edited at this `review_save_seq`: save it if nothing came after.
+    /// An edit in the auto-review pane's prompt for a level (`[ai.review.levels.<level>] prompt`).
+    ReviewPrompt(String, iced::widget::text_editor::Action),
+    /// A review prompt was last edited at this `review_save_seq`: save them all if nothing
+    /// came after.
     SaveReviewPrompt(u64),
+    /// A level's review prompt goes back to nib's.
+    ReviewPromptReset(String),
+    /// The reviewer's round limit one step up (`true`) or down: 1 … 5, then none.
+    ReviewRounds(bool),
     /// The reviewer's assistant, model or thinking level (`None`: the reviewed agent's; for the
     /// model with an assistant of its own, that assistant's default).
     ReviewAgent(Option<String>),
@@ -1620,9 +1642,10 @@ impl App {
                 }
             }
             Msg::ReviewLevel(level) => return self.ai_review_level(self.ai.cur, level),
-            Msg::ReviewPrompt(action) => {
+            Msg::ReviewPrompt(level, action) => {
                 let edit = action.is_edit();
-                self.ai.review_prompt.perform(action);
+                let Some(editor) = self.ai.review_prompts.get_mut(&level) else { return Task::none() };
+                editor.perform(action);
                 if edit {
                     self.ai.review_save_seq += 1;
                     let seq = self.ai.review_save_seq;
@@ -1631,11 +1654,12 @@ impl App {
             }
             Msg::SaveReviewPrompt(seq) => {
                 if seq == self.ai.review_save_seq {
-                    let prompt = Some(self.ai.review_prompt.text().trim().to_string()).filter(|p| !p.is_empty());
-                    self.ai.review.prompt = prompt.clone();
+                    self.ai.take_review_editors();
                     return self.ai_save_review();
                 }
             }
+            Msg::ReviewPromptReset(level) => return self.ai_review_prompt_set(&level, String::new()),
+            Msg::ReviewRounds(up) => return self.ai_review_rounds(up),
             Msg::ReviewAgent(a) => return self.ai_review_agent(a),
             Msg::ReviewModel(m) => return self.ai_review_model(m),
             Msg::ReviewEffort(e) => return self.ai_review_effort(e),
@@ -2344,8 +2368,8 @@ impl App {
                     "summary": c.auto.summary(),
                 },
             })).collect::<Vec<_>>(),
-            "review_prompt": ai.review_prompt.text().trim_end(),
-            "reviewer": { "agent": ai.review.agent, "model": ai.review.model, "effort": ai.review.effort },
+            "review_prompts": ai.review_prompts.iter().map(|(l, e)| (l.clone(), json!({ "text": e.text().trim_end(), "own": ai.review.level_prompt_is_own(l) }))).collect::<serde_json::Map<_, _>>(),
+            "reviewer": { "agent": ai.review.agent, "model": ai.review.model, "effort": ai.review.effort, "rounds": ai.review.round_limit() },
             "input": ai.input,
             "caret": ai.input[..ai.caret()].chars().count(),
             "menu": self.ai_menu_items().1.iter().map(|s| match s {
@@ -4007,6 +4031,7 @@ mod tests {
         let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), ..Default::default() });
         let mut a = chatting();
         a.ai.chats[0].auto.level = "low".into();
+        a.ai.review.rounds = Some(1);
         say(&mut a, "add a sum");
         // Not on a branch and nothing changed: nothing to review, said so, asked as before.
         event(&mut a, 7, done());
@@ -4049,7 +4074,7 @@ mod tests {
         assert!(c.auto.under_review() && c.auto.rounds == 1 && c.busy);
         assert!(c.turns.iter().any(|t| t.who == Who::User && t.text.contains("auto-reviewer reviewed your work")));
         assert_eq!(stage::state_of(c).0, "answering the review · round 1");
-        // Done again: the reviewer is woken (told it is its last look at low), not the user asked.
+        // Done again: the reviewer is woken (told it is its last look, one round), not the user asked.
         event(&mut a, 7, AiEvent::TurnDone { error: None });
         event(&mut a, 7, done());
         assert!(!a.ai.accepting && a.ai.chats[1].turns.last().is_some_and(|t| t.text.contains("answered round 1") && t.text.contains("last look")));
@@ -5151,6 +5176,31 @@ mod tests {
     }
 
     #[test]
+    fn review_prompt_edits_in_two_levels_are_both_saved() {
+        use iced::widget::text_editor::{Action, Edit};
+        let mut a = chatting();
+        let type_in = |a: &mut App, level: &str, text: &str| {
+            let _ = a.update(Message::Ai(Msg::ReviewPrompt(level.into(), Action::SelectAll)));
+            for ch in text.chars() {
+                let _ = a.update(Message::Ai(Msg::ReviewPrompt(level.into(), Action::Edit(Edit::Insert(ch)))));
+            }
+        };
+        // Low, then medium before low's save is due: low's tick is stale, medium's saves both.
+        type_in(&mut a, "low", "Only bugs.");
+        let low_tick = a.ai.review_save_seq;
+        type_in(&mut a, "medium", "Tests too.");
+        let _ = a.update(Message::Ai(Msg::SaveReviewPrompt(low_tick)));
+        assert!(a.ai.review.levels.is_empty(), "a stale tick does nothing");
+        let _ = a.update(Message::Ai(Msg::SaveReviewPrompt(a.ai.review_save_seq)));
+        assert_eq!((a.ai.review.level_prompt("low").as_deref(), a.ai.review.level_prompt("medium").as_deref()), (Some("Only bugs."), Some("Tests too.")));
+        // A reset (or nib ctl) while an edit waits elsewhere: that edit is kept too.
+        type_in(&mut a, "high", "Read it twice.");
+        let _ = a.update(Message::Ai(Msg::ReviewPromptReset("low".into())));
+        assert!(!a.ai.review.level_prompt_is_own("low") && a.ai.review.level_prompt("high").as_deref() == Some("Read it twice."));
+        assert!(a.ai.review_prompts["low"].text().starts_with("Scrutiny: low"), "the editor shows nib's again");
+    }
+
+    #[test]
     fn thinking_and_prompt_are_remembered_as_set_and_follow_config() {
         use iced::widget::text_editor::{Action, Edit};
         let mut a = chatting();
@@ -5186,13 +5236,17 @@ mod tests {
             worktree_per_feature: false,
             cloud_models: true,
             image_zoom_delay: 2.0,
-            review: nib_editor::config::ReviewConfig { level: "high".into(), prompt: Some("Tests first.".into()), ..Default::default() },
+            review: nib_editor::config::ReviewConfig {
+                level: "high".into(),
+                levels: [("high".to_string(), nib_editor::config::ReviewLevel { prompt: Some("Tests first.".into()), rounds: None })].into(),
+                ..Default::default()
+            },
         };
         let mut p = Panel::new(cfg.clone());
         p.open = true;
         let q = p.for_another_machine();
         assert!(!q.wpf, "WPF stays off");
-        assert!(q.review.level == "high" && q.review_prompt.text().trim() == "Tests first." && q.chats[0].auto.level == "high", "auto-review too");
+        assert!(q.review.level == "high" && q.review_prompts["high"].text().trim() == "Tests first." && q.chats[0].auto.level == "high", "auto-review too");
         assert!(q.open && !q.pick_model && q.cloud_models);
         assert_eq!(q.last, Some((AiAgent::Codex, Some("m1".into()))));
         assert_eq!((q.last_effort.as_deref(), q.last_prompt.as_str()), (Some("low"), "Be terse."));

@@ -1421,8 +1421,8 @@ impl App {
         column![title, self.hrule(), container(editor).padding(8).height(Length::Fill), container(text(note).size(11).color(dim)).padding(Padding { left: 10.0, right: 10.0, top: 0.0, bottom: 8.0 })].into()
     }
 
-    /// The auto-review pane: the shown agent's level, how its review stands, the user's review
-    /// prompt (every agent's), and what the level asks of the reviewer.
+    /// The auto-review pane: the shown agent's level, the reviewer, how its review stands, and
+    /// the level's prompt to edit (every agent's at that level).
     fn ai_review_pane(&self) -> Element<'_, Message> {
         let th = &self.theme;
         let (dim, fg, divider, accent, sel, panel, color) = (th.dim, th.foreground, th.divider, th.accent, th.selection, th.panel, th.agent_review);
@@ -1470,28 +1470,55 @@ impl App {
             }
             col = col.push(r.wrap());
         } else if level != "off" {
-            col = col.push(small("When this agent says it is done, a reviewer reads its plan and changes first, and goes back and forth with it until it signs off. Then you are asked. With worktree-per-feature off, its changes are the files nib saw it change in your folder.".into(), dim));
+            col = col.push(small("When an agent says it is done, a reviewer reads its plan and changes first, and goes back and forth with it until signoff. Then you are asked. With worktree-per-feature off, its changes are the files nib saw it change in your folder.".into(), dim));
         }
-        let editor = iced::widget::text_editor(&ai.review_prompt)
-            .placeholder("What you want a reviewer to look for, in every project, e.g. “Behaviour and tests matter; don't insist on libraries or idioms.”")
-            .on_action(|a| Message::Ai(Msg::ReviewPrompt(a)))
-            .font(self.face.font)
-            .size(12)
-            .padding(8)
-            .height(160)
-            .style(move |_: &iced::Theme, status| {
-                let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
-                iced::widget::text_editor::Style { background: Color::TRANSPARENT.into(), border: Border { color: if focused { accent } else { divider }, width: 1.0, radius: 3.0.into() }, placeholder: dim, value: fg, selection: sel }
-            });
-        col = col.push(small("YOUR REVIEW PROMPT · every agent, every level ([ai.review] prompt)".into(), dim)).push(editor);
-        if let Some(p) = cfg.level_prompt(&level) {
-            let own = cfg.levels.get(&level).and_then(|l| l.prompt.as_ref()).is_some();
-            let whose = if own { "yours" } else { "nib's" };
-            col = col
-                .push(small(format!("WHAT {} ASKS · {whose}, at most {} round(s) · change it in [ai.review.levels.{level}]", level.to_uppercase(), cfg.level_rounds(&level)), dim))
-                .push(container(text(p).size(11).color(dim)).padding(8).width(Length::Fill).style(move |_| container::Style { border: Border { color: divider, width: 1.0, radius: 3.0.into() }, ..Default::default() }));
+        // The round limit, every level's: 1 … 5, then none.
+        let limit = cfg.round_limit();
+        let step = |label: &'static str, msg: Option<Msg>| {
+            let c = if msg.is_some() { fg } else { dim };
+            button(text(label).size(10).color(c)).on_press_maybe(msg.map(Message::Ai)).padding([0, 5]).style(move |_: &iced::Theme, status: button::Status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed).then(|| Color { a: 0.12, ..fg }.into()),
+                border: Border { color: divider, width: 1.0, radius: 3.0.into() },
+                ..Default::default()
+            })
+        };
+        let shown = limit.map_or("∞".to_string(), |n| n.to_string());
+        let stepper = row![
+            step("▾", (limit != Some(1)).then_some(Msg::ReviewRounds(false))),
+            container(text(shown).size(12).color(fg)).width(22).align_x(iced::alignment::Horizontal::Center),
+            step("▴", limit.is_some().then_some(Msg::ReviewRounds(true))),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        let rounds_note = if limit.is_some() { "round(s) the reviewer may send before you are asked anyway" } else { "no limit: you are asked only once the reviewer signs off" };
+        col = col.push(row![small("rounds".into(), dim), stepper, small(rounds_note.into(), dim)].spacing(8).align_y(Alignment::Center).wrap());
+        // Every level's prompt: nib's until edited, then the user's ([ai.review.levels.<level>]).
+        for (name, prompt) in nib_editor::config::REVIEW_LEVEL_NAMES[1..].iter().filter_map(|l| ai.review_prompts.get(*l).map(|p| (*l, p))) {
+            let own = cfg.level_prompt_is_own(name);
+            let current = name == level;
+            let mut head = row![small(format!("{} · {}", name.to_uppercase(), if own { "yours" } else { "nib's" }), if current { fg } else { dim })].spacing(8).align_y(Alignment::Center);
+            if current {
+                head = head.push(small("(this agent's)".into(), dim));
+            }
+            if own {
+                head = head.push(key("reset to nib's", accent, Msg::ReviewPromptReset(name.to_string())));
+            }
+            let on = name.to_string();
+            let editor = iced::widget::text_editor(prompt)
+                .placeholder("What a reviewer at this level looks for (empty: nib's)")
+                .on_action(move |a| Message::Ai(Msg::ReviewPrompt(on.clone(), a)))
+                .font(self.face.font)
+                .size(12)
+                .padding(8)
+                .height(180)
+                .style(move |_: &iced::Theme, status| {
+                    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+                    let edge = if focused || current { accent } else { divider };
+                    iced::widget::text_editor::Style { background: Color::TRANSPARENT.into(), border: Border { color: edge, width: 1.0, radius: 3.0.into() }, placeholder: dim, value: fg, selection: sel }
+                });
+            col = col.push(head.wrap()).push(editor);
         }
-        let title = self.ai_pane_title(format!("auto-review · before you are asked to accept {}'s work", self.ai_name()));
+        let title = self.ai_pane_title("auto-review · before you are asked to accept an agent's work".to_string());
         column![title, self.hrule(), scrollable(col).style(crate::theme::scrollbar).height(Length::Fill)].into()
     }
 

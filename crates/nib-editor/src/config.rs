@@ -122,7 +122,8 @@ pub struct ReviewConfig {
     /// `off`, `low`, `medium` or `high`: what new agents start with.
     #[serde(default = "default_review_level")]
     pub level: String,
-    /// What the user wants a reviewer to look for: added to every level's prompt.
+    /// Left from when one prompt went with every level: accepted so an old config.toml still
+    /// loads, never used, and removed the next time nib saves `[ai.review]`.
     pub prompt: Option<String>,
     /// The reviewer's assistant (`claude`, `codex`, …); unset: the reviewed agent's.
     pub agent: Option<String>,
@@ -131,8 +132,11 @@ pub struct ReviewConfig {
     pub model: Option<String>,
     /// The reviewer's thinking level; unset: the reviewed agent's.
     pub effort: Option<String>,
-    /// `[ai.review.levels.<level>]`: the user's own prompt and round limit for a level, in place
-    /// of nib's (`REVIEW_LEVELS`).
+    /// How many rounds the reviewer may send before the user is asked anyway, at every level;
+    /// `0`: no limit. Unset: `DEFAULT_REVIEW_ROUNDS`.
+    pub rounds: Option<u32>,
+    /// `[ai.review.levels.<level>]`: the user's own prompt for a level, in place of nib's
+    /// (`REVIEW_LEVELS`); the one edited in the auto-review pane.
     #[serde(default)]
     pub levels: std::collections::BTreeMap<String, ReviewLevel>,
 }
@@ -143,7 +147,8 @@ pub struct ReviewConfig {
 pub struct ReviewLevel {
     /// In place of nib's prompt for this level.
     pub prompt: Option<String>,
-    /// How many rounds the reviewer may send before the user is asked anyway.
+    /// Left from when each level had its own round limit (now `[ai.review] rounds`): accepted
+    /// so an old config.toml still loads, never used, and removed the next time nib saves.
     pub rounds: Option<u32>,
 }
 
@@ -153,23 +158,28 @@ fn default_review_level() -> String {
 
 impl Default for ReviewConfig {
     fn default() -> Self {
-        Self { level: default_review_level(), prompt: None, agent: None, model: None, effort: None, levels: Default::default() }
+        Self { level: default_review_level(), prompt: None, agent: None, model: None, effort: None, rounds: None, levels: Default::default() }
     }
 }
 
 /// The scrutiny levels, in order, `off` first.
 pub const REVIEW_LEVEL_NAMES: [&str; 4] = ["off", "low", "medium", "high"];
 
-/// nib's own prompt and round limit for each level but `off`: what a level means until the
-/// user says otherwise (`[ai.review.levels.<level>]`).
-pub const REVIEW_LEVELS: [(&str, &str, u32); 3] = [
+/// The reviewer's round limit until the user picks one (`[ai.review] rounds`).
+pub const DEFAULT_REVIEW_ROUNDS: u32 = 2;
+
+/// The highest round limit short of none: the pane's stepper goes 1 … this, then no limit.
+pub const MAX_REVIEW_ROUNDS: u32 = 5;
+
+/// nib's own prompt for each level but `off`: what a level means until the user says otherwise
+/// (`[ai.review.levels.<level>]`).
+pub const REVIEW_LEVELS: [(&str, &str); 3] = [
     (
         "low",
         "Scrutiny: low. Read the plan and the diff. Comment only on what is wrong: behaviour that \
 does not do what the task or the plan says, a bug you can point at, a step of the plan left out \
 or something done that the plan did not mention. Do not comment on style, naming or taste. \
 Sign off as soon as nothing like that is left.",
-        1,
     ),
     (
         "medium",
@@ -178,7 +188,6 @@ that cover the change. Comment on what is wrong (behaviour against the task and 
 a broken build or test) and on what is missing: tests for the new behaviour, errors not handled, \
 needless complexity. Leave style and taste alone unless it hides a bug. Sign off when what is \
 left is a matter of taste.",
-        2,
     ),
     (
         "high",
@@ -187,7 +196,6 @@ and try the change itself the way a user would. Comment on correctness and missi
 on design: does it fit how the codebase already does things, is something reused that exists, \
 are names and structure clear, is anything slow for no reason. Make a second pass over the whole \
 diff before you send. Sign off only when you would land it yourself.",
-        4,
     ),
 ];
 
@@ -195,13 +203,56 @@ impl ReviewConfig {
     /// The prompt for `level`: the user's, else nib's (`None`: `off`, or no such level).
     pub fn level_prompt(&self, level: &str) -> Option<String> {
         let own = self.levels.get(level).and_then(|l| l.prompt.clone()).filter(|p| !p.trim().is_empty());
-        own.or_else(|| REVIEW_LEVELS.iter().find(|(n, _, _)| *n == level).map(|(_, p, _)| p.to_string()))
+        own.or_else(|| Self::default_level_prompt(level).map(str::to_string))
     }
 
-    /// How many rounds the reviewer may send at `level` before the user is asked anyway.
-    pub fn level_rounds(&self, level: &str) -> u32 {
-        let own = self.levels.get(level).and_then(|l| l.rounds);
-        own.or_else(|| REVIEW_LEVELS.iter().find(|(n, _, _)| *n == level).map(|(_, _, r)| *r)).unwrap_or(2).max(1)
+    /// nib's own prompt for `level` (`None`: `off`, or no such level).
+    pub fn default_level_prompt(level: &str) -> Option<&'static str> {
+        REVIEW_LEVELS.iter().find(|(n, _)| *n == level).map(|(_, p)| *p)
+    }
+
+    /// Whether `level`'s prompt is the user's own rather than nib's.
+    pub fn level_prompt_is_own(&self, level: &str) -> bool {
+        self.levels.get(level).and_then(|l| l.prompt.as_deref()).is_some_and(|p| !p.trim().is_empty())
+    }
+
+    /// `level`'s prompt is now `text`: the user's own, or back to nib's when it is empty or
+    /// nib's.
+    pub fn set_level_prompt(&mut self, level: &str, text: &str) {
+        let text = text.trim();
+        let own = (!text.is_empty() && Self::default_level_prompt(level).is_none_or(|d| d.trim() != text)).then(|| text.to_string());
+        match own {
+            Some(p) => self.levels.entry(level.to_string()).or_default().prompt = Some(p),
+            None => {
+                self.levels.remove(level);
+            }
+        }
+    }
+
+    /// How many rounds the reviewer may send before the user is asked anyway (`None`: no
+    /// limit).
+    pub fn round_limit(&self) -> Option<u32> {
+        match self.rounds.unwrap_or(DEFAULT_REVIEW_ROUNDS) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// The round limit one step up (`up`) or down the stepper: 1 … `MAX_REVIEW_ROUNDS`, then
+    /// none; it stops at either end.
+    pub fn step_rounds(&mut self, up: bool) {
+        let next = match (self.round_limit(), up) {
+            (None, true) => None,
+            (None, false) => Some(MAX_REVIEW_ROUNDS),
+            (Some(n), true) if n >= MAX_REVIEW_ROUNDS => None,
+            (Some(n), true) => Some(n + 1),
+            (Some(n), false) => Some(n.saturating_sub(1).max(1)),
+        };
+        self.rounds = match next {
+            None => Some(0),
+            Some(n) if n == DEFAULT_REVIEW_ROUNDS => None,
+            n => n,
+        };
     }
 }
 
@@ -654,6 +705,60 @@ pub struct UserSettings {
 
 /// Set `doc[table][key]`, or remove it when `v` is None (the built-in default applies).
 /// The table is only created when there is something to put in it.
+/// `[ai.review]` in `doc` as `r` says (see `UserSettings::save_ai_review`).
+pub fn put_review(doc: &mut toml_edit::DocumentMut, r: &ReviewConfig) {
+    let ai = table(doc, "ai");
+    let fields: [(&str, Option<toml_edit::Item>); 6] = [
+        ("level", Some(r.level.as_str()).filter(|l| *l != default_review_level()).map(toml_edit::value)),
+        ("prompt", None),
+        ("agent", r.agent.as_deref().map(toml_edit::value)),
+        ("model", r.model.as_deref().map(toml_edit::value)),
+        ("effort", r.effort.as_deref().map(toml_edit::value)),
+        ("rounds", r.rounds.map(|n| toml_edit::value(n as i64))),
+    ];
+    let own: Vec<(&str, Option<&str>)> = REVIEW_LEVEL_NAMES[1..].iter().map(|l| (*l, r.levels.get(*l).and_then(|v| v.prompt.as_deref()))).collect();
+    if !ai.get("review").is_some_and(|i| i.is_table()) {
+        if fields.iter().all(|(_, v)| v.is_none()) && own.iter().all(|(_, v)| v.is_none()) {
+            return;
+        }
+        ai["review"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let t = ai["review"].as_table_mut().expect("just ensured");
+    for (k, v) in fields {
+        match v {
+            Some(v) => t[k] = v,
+            None => {
+                t.remove(k);
+            }
+        }
+    }
+    for (level, prompt) in own {
+        match prompt {
+            Some(p) => {
+                if !t.get("levels").is_some_and(|i| i.is_table()) {
+                    let mut levels = toml_edit::Table::new();
+                    levels.set_implicit(true);
+                    t["levels"] = toml_edit::Item::Table(levels);
+                }
+                let levels = t["levels"].as_table_mut().expect("just ensured");
+                if !levels.get(level).is_some_and(|i| i.is_table()) {
+                    levels[level] = toml_edit::Item::Table(toml_edit::Table::new());
+                }
+                let l = levels[level].as_table_mut().expect("just ensured");
+                l["prompt"] = toml_edit::value(p);
+                l.remove("rounds");
+            }
+            None => {
+                let Some(levels) = t.get_mut("levels").and_then(|i| i.as_table_mut()) else { continue };
+                levels.remove(level);
+                if levels.is_empty() {
+                    t.remove("levels");
+                }
+            }
+        }
+    }
+}
+
 fn set_or_default(doc: &mut toml_edit::DocumentMut, tbl: &str, key: &str, v: Option<toml_edit::Item>) {
     match v {
         Some(v) => table(doc, tbl)[key] = v,
@@ -911,33 +1016,13 @@ impl Config {
         })
     }
 
-    /// Write `[ai.review]`'s `level`, `prompt` and the reviewer's `agent`, `model`, `effort`
-    /// (a default or `None`: removed). Its `levels` are the user's to write by hand.
+    /// Write `[ai.review]`'s `level`, `rounds` and the reviewer's `agent`, `model`, `effort` (a
+    /// default or `None`: removed), and each level's `prompt` (`[ai.review.levels.<level>]`;
+    /// nib's: the level's table removed). Leftovers of older configs (`[ai.review] prompt`, a
+    /// level's `rounds`) are removed.
     pub fn save_ai_review(r: &ReviewConfig) -> anyhow::Result<PathBuf> {
         Self::edit(|doc| {
-            let ai = table(doc, "ai");
-            let fields: [(&str, Option<&str>); 5] = [
-                ("level", Some(r.level.as_str()).filter(|l| *l != default_review_level())),
-                ("prompt", r.prompt.as_deref()),
-                ("agent", r.agent.as_deref()),
-                ("model", r.model.as_deref()),
-                ("effort", r.effort.as_deref()),
-            ];
-            if !ai.get("review").is_some_and(|i| i.is_table()) {
-                if fields.iter().all(|(_, v)| v.is_none()) {
-                    return Ok(());
-                }
-                ai["review"] = toml_edit::Item::Table(toml_edit::Table::new());
-            }
-            let t = ai["review"].as_table_mut().expect("just ensured");
-            for (k, v) in fields {
-                match v {
-                    Some(v) => t[k] = toml_edit::value(v),
-                    None => {
-                        t.remove(k);
-                    }
-                }
-            }
+            put_review(doc, r);
             Ok(())
         })
     }
@@ -987,14 +1072,57 @@ root = "~/code"
 "##;
 
     #[test]
+    fn review_prompts_and_rounds_are_written_and_reset() {
+        // An old config: a prompt for every level and a round limit per level, under comments.
+        let old = "# mine\n[ai]\nagent = \"claude\"\n\n[ai.review]\nlevel = \"high\"\nprompt = \"old base\"\n\n[ai.review.levels.low]\nrounds = 3\n\n[ai.review.levels.high]\nprompt = \"Bugs.\"\nrounds = 4\n";
+        let mut doc: toml_edit::DocumentMut = old.parse().unwrap();
+        let mut r = toml::from_str::<Config>(old).unwrap().ai.review;
+        r.set_level_prompt("medium", "Tests first.");
+        r.step_rounds(false);
+        put_review(&mut doc, &r);
+        let back: Config = toml::from_str(&doc.to_string()).unwrap();
+        let b = &back.ai.review;
+        assert!(b.prompt.is_none() && b.levels.values().all(|l| l.rounds.is_none()), "leftovers gone:\n{doc}");
+        assert!(!b.levels.contains_key("low"), "a level with nothing of the user's left goes:\n{doc}");
+        assert_eq!((b.level_prompt("medium").as_deref(), b.level_prompt("high").as_deref(), b.round_limit()), (Some("Tests first."), Some("Bugs."), Some(1)));
+        assert!(doc.to_string().starts_with("# mine\n") && !doc.to_string().contains("[ai.review.levels]\n"), "comments kept, levels implicit:\n{doc}");
+        // Back to nib's everywhere, no limit: the levels table goes, rounds = 0 stays.
+        r.set_level_prompt("medium", "");
+        r.set_level_prompt("high", ReviewConfig::default_level_prompt("high").unwrap());
+        r.rounds = Some(0);
+        put_review(&mut doc, &r);
+        let t = doc.to_string();
+        assert!(!t.contains("levels") && t.contains("rounds = 0") && t.contains("level = \"high\""), "{t}");
+        assert_eq!(toml::from_str::<Config>(&t).unwrap().ai.review.round_limit(), None);
+        // From nothing: only what differs from the defaults is written.
+        let mut empty = toml_edit::DocumentMut::new();
+        put_review(&mut empty, &ReviewConfig::default());
+        assert!(!empty.to_string().contains("review"), "{empty}");
+        let mut one = ReviewConfig::default();
+        one.set_level_prompt("low", "Only bugs.");
+        put_review(&mut empty, &one);
+        assert!(empty.to_string().trim().ends_with("\n[ai.review.levels.low]\nprompt = \"Only bugs.\""), "{empty}");
+    }
+
+    #[test]
     fn parse_example() {
         // The shipped example parses, and copying it as is changes nothing: no connections.
         let shipped: Config = toml::from_str(include_str!("../../../config/config.example.toml")).unwrap();
         assert!(shipped.profiles.is_empty(), "the example adds no connections");
         assert!(shipped.ai.worktree_per_feature && shipped.ai.pick_model, "defaults, untouched");
         assert_eq!(shipped.ai.review, ReviewConfig::default(), "auto-review: medium, nib's prompts");
-        let own: Config = toml::from_str("[ai.review]\nagent = \"codex\"\nmodel = \"gpt-6\"\n[ai.review.levels.low]\nrounds = 3\n").unwrap();
-        assert_eq!((own.ai.review.agent.as_deref(), own.ai.review.model.as_deref(), own.ai.review.level_rounds("low"), own.ai.review.level_rounds("high")), (Some("codex"), Some("gpt-6"), 3, 4));
+        let own: Config = toml::from_str("[ai.review]\nagent = \"codex\"\nmodel = \"gpt-6\"\nrounds = 3\n[ai.review.levels.low]\nprompt = \"Bugs only.\"\nrounds = 3\n").unwrap();
+        assert_eq!((own.ai.review.agent.as_deref(), own.ai.review.model.as_deref(), own.ai.review.round_limit()), (Some("codex"), Some("gpt-6"), Some(3)));
+        assert_eq!((own.ai.review.level_prompt("low").as_deref(), own.ai.review.level_prompt("high").as_deref()), (Some("Bugs only."), ReviewConfig::default_level_prompt("high")));
+        let mut r = ReviewConfig::default();
+        let steps: Vec<Option<u32>> = (0..6).map(|_| { r.step_rounds(true); r.round_limit() }).collect();
+        assert_eq!(steps, [Some(3), Some(4), Some(5), None, None, None], "up to 5, then no limit, and it stays");
+        r.step_rounds(false);
+        assert_eq!((r.round_limit(), r.rounds), (Some(5), Some(5)));
+        (0..6).for_each(|_| r.step_rounds(false));
+        assert_eq!(r.round_limit(), Some(1), "1 at the bottom");
+        r.step_rounds(true);
+        assert_eq!(r.rounds, None, "the default is not written");
         let c: Config = toml::from_str(LIVED_IN).unwrap();
         assert_eq!(
             c.profiles["gpu"].target().unwrap(),

@@ -111,16 +111,16 @@
 # and its changes, comments, and goes back and forth with it until it signs off.
 [ai.review]
 # level = "medium"      # off | low | medium | high: what new agents start with (R on an agent's row)
-# prompt = "I care about behaviour and tests, not Rust idioms."  # added to every level's prompt
+# rounds = 3            # the most rounds the reviewer may send before you are asked anyway, at
+#                       # every level (default 2; 0: no limit). The pane's rounds stepper
 # agent = "codex"       # the reviewer's assistant (default: the reviewed agent's)
 # model = "gpt-5"       # its model (default: the reviewed agent's, or the assistant's own)
 # effort = "high"       # its thinking level (default: the reviewed agent's)
 #
-# What each level means is yours to change: a prompt in place of nib's, and the most rounds
-# the reviewer may send before you are asked anyway (defaults: low 1, medium 2, high 4).
+# What each level asks of the reviewer is yours to change: a prompt in place of nib's. The
+# auto-review pane shows all three and writes them here as you edit.
 # [ai.review.levels.high]
 # prompt = "Read everything twice. Run the full test suite."
-# rounds = 3
 
 # Override shortcuts: chord = command name, or "none" to unbind.
 # Command names: see `nib --commands` (or the command palette, Cmd/Ctrl+Shift+P).

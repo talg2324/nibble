@@ -76,8 +76,8 @@ impl Auto {
     }
 }
 
-/// What the reviewer's sessions add to its assistant's system prompt: its role, the level's
-/// prompt, and the user's own.
+/// What the reviewer's sessions add to its assistant's system prompt: its role and the level's
+/// prompt (the user's, else nib's).
 fn reviewer_prompt(cfg: &ReviewConfig, level: &str) -> String {
     let mut p = String::from(
         "You are nib's auto-reviewer. Another agent says it finished a job; before the user sees it, you review its work: \
@@ -89,10 +89,6 @@ fn reviewer_prompt(cfg: &ReviewConfig, level: &str) -> String {
     if let Some(level) = cfg.level_prompt(level) {
         p.push_str("\n\n");
         p.push_str(&level);
-    }
-    if let Some(own) = cfg.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        p.push_str("\n\nWhat the user wants from a review:\n");
-        p.push_str(own);
     }
     p
 }
@@ -145,9 +141,11 @@ impl App {
         match reviewer {
             Some(j) => {
                 let rid = Self::ai_session_of(&self.ai.chats[j]).expect("filtered");
-                let limit = self.ai.review.level_rounds(&level);
                 let rounds = self.ai.chats[i].auto.rounds;
-                let last = if rounds >= limit { format!(" This is your last look ({limit} round(s) at {level}): sign off, or what is open goes to the user as it is.") } else { String::new() };
+                let last = match self.ai.review.round_limit() {
+                    Some(limit) if rounds >= limit => format!(" This is your last look ({limit} round(s)): sign off, or what is open goes to the user as it is."),
+                    _ => String::new(),
+                };
                 let text = if rounds == 0 {
                     format!("(nib: the agent said its job is done again:\n{}\nReview its work as it is now (`nib-review work`), at {level}.{last})", f.text())
                 } else {
@@ -214,13 +212,12 @@ impl App {
         let Some(i) = self.ai.chats[j].auto.reviews.and_then(|k| self.ai_chat_ix(k)) else { return Task::none() };
         match r {
             AiReview::Sent { round, message, threads, open } => {
-                let level = self.ai.chats[i].auto.level.clone();
-                let limit = self.ai.review.level_rounds(&level);
+                let limit = self.ai.review.round_limit();
                 let c = &mut self.ai.chats[i];
                 c.auto.rounds += 1;
                 (c.auto.threads, c.auto.open) = (threads, open);
-                // Past its level's rounds: the user decides on what is open.
-                if c.auto.rounds > limit {
+                // Past the round limit: the user decides on what is open.
+                if let Some(limit) = limit.filter(|l| c.auto.rounds > *l) {
                     c.auto.rounds = limit;
                     return self.ai_review_release(i, End::Limit);
                 }
@@ -294,11 +291,34 @@ impl App {
         Task::batch([self.ai_save_review(), self.flash_info(format!("auto-review: {level}"))])
     }
 
-    /// The user's review prompt is now `text` (`nib ctl ai review prompt`): saved.
-    pub(in crate::app) fn ai_review_prompt_set(&mut self, text: String) -> Task<Message> {
-        let prompt = Some(text.trim().to_string()).filter(|p| !p.is_empty());
-        self.ai.review_prompt = iced::widget::text_editor::Content::with_text(prompt.as_deref().unwrap_or_default());
-        self.ai.review.prompt = prompt;
+    /// The round limit one step up or down (1 … 5, then none), for every level: saved.
+    pub(super) fn ai_review_rounds(&mut self, up: bool) -> Task<Message> {
+        self.ai.review.step_rounds(up);
+        self.ai_save_review()
+    }
+
+    /// The round limit is now `n` (`0`: none), from `nib ctl ai review rounds`: saved.
+    pub(in crate::app) fn ai_review_rounds_set(&mut self, n: u32) -> Task<Message> {
+        self.ai.review.rounds = (n != nib_editor::config::DEFAULT_REVIEW_ROUNDS).then_some(n);
+        self.ai_save_review()
+    }
+
+    /// The shown agent's level (a reviewer's: the level it reviews at).
+    pub(in crate::app) fn ai_review_level_shown(&self) -> String {
+        self.ai.auto.level.clone()
+    }
+
+    /// `level`'s review prompt is now `text` (empty: nib's), from `nib ctl ai review prompt` or
+    /// the pane's reset: saved.
+    pub(in crate::app) fn ai_review_prompt_set(&mut self, level: &str, text: String) -> Task<Message> {
+        if !REVIEW_LEVEL_NAMES[1..].contains(&level) {
+            return self.flash_warn(format!("auto-review prompts: {}", REVIEW_LEVEL_NAMES[1..].join(", ")));
+        }
+        // An edit waiting to be saved in another level goes with this one.
+        self.ai.take_review_editors();
+        self.ai.review.set_level_prompt(level, &text);
+        let shown = self.ai.review.level_prompt(level).unwrap_or_default();
+        self.ai.review_prompts.insert(level.to_string(), iced::widget::text_editor::Content::with_text(&shown));
         self.ai.review_save_seq += 1;
         self.ai_save_review()
     }
@@ -349,7 +369,13 @@ mod tests {
         assert!(a.summary().unwrap().ends_with("you decide"));
         a.shared = true;
         assert!(a.summary().unwrap().contains("· reviewed in your folder"));
-        let p = reviewer_prompt(&ReviewConfig { prompt: Some("No Rust idioms.".into()), ..Default::default() }, "low");
-        assert!(p.contains("Scrutiny: low") && p.ends_with("No Rust idioms."));
+        assert!(reviewer_prompt(&ReviewConfig::default(), "low").ends_with("Sign off as soon as nothing like that is left."));
+        let mut cfg = ReviewConfig { prompt: Some("Left from an old config.".into()), ..Default::default() };
+        cfg.set_level_prompt("low", "Bugs only. No Rust idioms.");
+        let p = reviewer_prompt(&cfg, "low");
+        assert!(p.ends_with("Bugs only. No Rust idioms.") && !p.contains("Scrutiny: low") && !p.contains("old config"));
+        assert!(reviewer_prompt(&cfg, "high").contains("Scrutiny: high"));
+        cfg.set_level_prompt("low", ReviewConfig::default_level_prompt("low").unwrap());
+        assert!(!cfg.level_prompt_is_own("low") && cfg.levels.is_empty(), "nib's again: nothing of the user's left");
     }
 }
