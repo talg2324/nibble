@@ -6,7 +6,7 @@
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use helix_core::history::{History, State};
 use helix_core::{Assoc, Range, Rope, RopeSlice, Selection, Tendril, Transaction};
-use nib_syntax::Syntax;
+use nib_syntax::LiveSyntax;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,9 @@ pub struct Document {
     pub path: Option<PathBuf>,
     /// mtime reported by the daemon when last read/written; used for conflict detection on save.
     pub disk_mtime_ns: Option<u128>,
-    pub syntax: Option<Syntax>,
+    /// Kept up to date on a background thread: edits never wait for a parse. Highlighting
+    /// comes from the last tree until the next one lands (`poll_syntax`).
+    pub syntax: Option<LiveSyntax>,
     pub read_only: bool,
     pub tab_width: usize,
     /// What Enter and paste insert: the file's own line ending (`"\r\n"` for a CRLF file, as git
@@ -103,7 +105,33 @@ impl Document {
         }
         let Some(path) = &self.path else { return };
         if let Some(lang) = nib_syntax::registry().detect(path, self.text.slice(..)) {
-            self.syntax = Syntax::new(&self.text, lang).ok();
+            self.syntax = LiveSyntax::new(&self.text, lang).ok();
+        }
+    }
+
+    /// Takes a background parse that landed. `true`: the highlighting changed (redraw).
+    pub fn poll_syntax(&mut self) -> bool {
+        match self.syntax.as_mut().map(|s| s.poll()) {
+            Some(Ok(changed)) => changed,
+            // Too slow to parse even in the background: no highlighting, as when opened so.
+            Some(Err(_)) => {
+                self.syntax = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Calls `f` (on another thread) when the running background parse lands. `false`, and `f`
+    /// is dropped: none is running.
+    pub fn when_parsed(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        self.syntax.as_ref().is_some_and(|s| s.when_parsed(f))
+    }
+
+    /// Waits for the syntax tree to catch up with the text.
+    pub fn sync_syntax(&mut self) {
+        if self.syntax.as_mut().is_some_and(|s| s.wait().is_err()) {
+            self.syntax = None;
         }
     }
 
@@ -204,9 +232,7 @@ impl Document {
             self.selection = self.selection.clone().map(tx.changes());
         }
         if let Some(syn) = &mut self.syntax {
-            if syn.update(&old, &self.text, tx.changes()).is_err() {
-                self.syntax = Syntax::new(&self.text, syn.lang).ok();
-            }
+            syn.edit(&old, &self.text, tx.changes());
         }
     }
 
@@ -1100,12 +1126,35 @@ mod tests {
         }
         d.undo();
         d.undo();
+        d.sync_syntax();
         let n = d.text.len_bytes();
         let incr = d.syntax.as_ref().unwrap().spans(&d.text, 0..n);
-        let fresh = Syntax::new(&d.text, d.syntax.as_ref().unwrap().lang)
+        let fresh = nib_syntax::Syntax::new(&d.text, d.syntax.as_ref().unwrap().lang)
             .unwrap()
             .spans(&d.text, 0..n);
         assert_eq!(incr, fresh);
+    }
+
+    #[test]
+    fn stale_syntax_maps_spans_until_the_parse_lands() {
+        let src = "# tidepool\n\nAda wrote *this* and `code`.\n\n```bash\nfor x in 1; do echo; done\n```\n";
+        let mut d = Document::new(Rope::from(src), Some("ada.md".into()));
+        d.attach_syntax();
+        d.set_cursor(d.char_at(2, 4), false);
+        for c in "very **bold** ".chars() {
+            d.type_char(c);
+        }
+        d.move_doc(true, false);
+        d.newline();
+        // Before the parse lands (or after: either way) spans are ordered, disjoint, in bounds.
+        let n = d.text.len_bytes();
+        let spans = d.syntax.as_ref().unwrap().spans(&d.text, 0..n);
+        assert!(spans.windows(2).all(|w| w[0].bytes.end <= w[1].bytes.start), "{spans:?}");
+        assert!(spans.iter().all(|s| s.bytes.start < s.bytes.end && s.bytes.end <= n));
+        d.sync_syntax();
+        assert!(!d.syntax.as_ref().unwrap().stale());
+        let fresh = nib_syntax::Syntax::new(&d.text, d.syntax.as_ref().unwrap().lang).unwrap().spans(&d.text, 0..n);
+        assert_eq!(d.syntax.as_ref().unwrap().spans(&d.text, 0..n), fresh);
     }
 
     #[test]

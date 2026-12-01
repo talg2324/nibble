@@ -38,6 +38,9 @@ pub struct Theme {
     pub diff_add: Color,
     pub diff_del: Color,
     syntax: HashMap<String, Color>,
+    /// `scope` of each of `nib_syntax::SCOPES`, by index (`Highlight::get()`): the editor looks
+    /// colours up per character, so not by name.
+    highlights: Vec<Color>,
 }
 
 /// A user-settable UI colour: `[theme]` key, label in Settings > Appearance, group, default.
@@ -135,6 +138,7 @@ impl Theme {
             diff_add: black,
             diff_del: black,
             syntax: HashMap::new(),
+            highlights: Vec::new(),
         };
         for u in UI_COLORS {
             *t.slot(u.key).expect("table key") = u.default;
@@ -154,7 +158,13 @@ impl Theme {
                 None => warnings.push(format!("[theme.syntax] {k} = {v:?}: expected \"#rrggbb\"")),
             }
         }
+        t.highlights = nib_syntax::SCOPES.iter().map(|s| t.scope(s)).collect();
         (t, warnings)
+    }
+
+    /// The colour of a highlight (`scope` of its name, precomputed).
+    pub fn highlight(&self, h: nib_syntax::Highlight) -> Color {
+        self.highlights.get(h.get() as usize).copied().unwrap_or(self.foreground)
     }
 
     /// The colour of a skill group, wherever its name or one of its skills is shown.

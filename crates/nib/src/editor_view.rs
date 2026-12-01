@@ -14,7 +14,8 @@ use iced::alignment;
 use iced::{
     mouse, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Shadow, Size,
 };
-use nib_editor::document::{char_width, line_end};
+use nib_editor::document::{char_at_visual_col, char_width, line_end};
+use helix_core::RopeSlice;
 use nib_editor::Document;
 
 use crate::theme::Theme;
@@ -80,13 +81,68 @@ pub struct Typeface {
 /// Cells between a line's end and its blame.
 const BLAME_GAP: usize = 4;
 
+/// Lines longer than this (bytes) are drawn without syntax colours, as VS Code does: minified
+/// JSON or JS, where colouring would cost more than it shows.
+const LONG_LINE: usize = 20_000;
+
+/// The part of a line in view: chars `start..end` (char indices in the document); `cols[i]` is
+/// the visual column of char `start + i`, and the last one that of `end`.
+struct Window {
+    lstart: usize,
+    lend: usize,
+    start: usize,
+    end: usize,
+    cols: Vec<usize>,
+}
+
+impl Window {
+    /// The visual column of `pos` on this line, as far as the view goes: left of the window
+    /// is column 0, right of it past `right`.
+    fn col(&self, pos: usize, right: usize) -> usize {
+        if pos < self.start {
+            0
+        } else if pos > self.end {
+            right + 1
+        } else {
+            self.cols[pos - self.start]
+        }
+    }
+}
+
+/// Cells `c` takes at visual column `col`.
+fn cell_width(c: char, col: usize, tab: usize) -> usize {
+    if c == '\t' {
+        tab - col % tab
+    } else {
+        char_width(c)
+    }
+}
+
+/// From char `from` (at visual column `col`) towards `to`: the first char whose cells reach past
+/// column `goal`, and its column.
+fn advance(t: RopeSlice, from: usize, to: usize, mut col: usize, goal: usize, tab: usize) -> (usize, usize) {
+    let mut pos = from;
+    for c in t.slice(from..to).chars() {
+        let w = cell_width(c, col, tab);
+        if col + w > goal {
+            break;
+        }
+        col += w;
+        pos += 1;
+    }
+    (pos, col)
+}
+
 pub struct EditorView<'a, Message> {
     doc: &'a Document,
     theme: &'a Theme,
     top: usize,
     left: usize,
     face: Typeface,
+    /// Sorted by `from`.
     marks: Vec<Mark>,
+    /// The longest mark's length: how far before a line a mark reaching it can start.
+    mark_len: usize,
     /// Someone else drives this editor: their name on a flag at the cursor, and its colour.
     tag: Option<(String, Color)>,
     /// Git blame for the selection: dim text after the end of this 0-based line.
@@ -113,6 +169,7 @@ impl<'a, Message> EditorView<'a, Message> {
             left,
             face,
             marks: Vec::new(),
+            mark_len: 0,
             tag: None,
             blame: None,
             notes: Vec::new(),
@@ -120,7 +177,10 @@ impl<'a, Message> EditorView<'a, Message> {
         }
     }
 
-    pub fn marks(mut self, marks: Vec<Mark>) -> Self {
+    pub fn marks(mut self, mut marks: Vec<Mark>) -> Self {
+        // Usually built in order already, and then this is a single pass.
+        marks.sort_by_key(|m| m.from);
+        self.mark_len = marks.iter().map(|m| m.to.saturating_sub(m.from)).max().unwrap_or(0);
         self.marks = marks;
         self
     }
@@ -153,7 +213,8 @@ struct State {
     /// Cmd on macOS, Ctrl elsewhere.
     command: bool,
     last_size: (usize, usize),
-    /// The cell under the mouse last reported with `Hover`.
+    /// The word under the mouse last reported with `Hover` (line, first char), `None` after a
+    /// `HoverEnd`. Moving within a word, or from one non-word cell to another, says nothing.
     hover: Option<(usize, usize)>,
     /// When and where the last left press was (for double clicks).
     last_press: Option<(Instant, (usize, usize))>,
@@ -282,10 +343,10 @@ where
                     let col = self.left + ((p.x - area.x) / st.char_w).floor() as usize;
                     (line < self.doc.text.len_lines()).then_some((line, col, row))
                 });
-                let now = hit.map(|(line, col, _)| (line, col));
+                let now = hit.and_then(|(line, col, _)| self.word_at(line, col));
                 if now != st.hover {
                     st.hover = now;
-                    let ev = match hit {
+                    let ev = match hit.filter(|_| now.is_some()) {
                         Some((line, col, row)) => {
                             let cell = Rectangle {
                                 x: area.x + (col - self.left) as f32 * st.char_w,
@@ -382,18 +443,59 @@ where
         let ranges = doc.selection.ranges();
         let (cur_line, _) = doc.cursor_line_col();
         let tab = doc.tab_width;
-
-        let byte_lo = t.line_to_byte(first);
-        let byte_hi = if last >= nlines {
-            t.len_bytes()
-        } else {
-            t.line_to_byte(last)
+        let no_selection = ranges.iter().all(|r| r.is_empty());
+        // Whether `pos` is selected: helix keeps ranges sorted and disjoint.
+        let selected_at = |pos: usize| {
+            let i = ranges.partition_point(|r| r.to() <= pos);
+            ranges.get(i).is_some_and(|r| r.from() <= pos)
         };
-        let spans = doc
-            .syntax
-            .as_ref()
-            .map(|s| s.spans(&doc.text, byte_lo..byte_hi))
-            .unwrap_or_default();
+        // Columns in view: only these are walked, coloured and drawn, however long the line.
+        let right = self.left + (text_clip.width / cw).ceil().max(0.0) as usize + 1;
+
+        // Each visible line's window: from the char at column `left` to past column `right`.
+        let windows: Vec<Window> = (first..last)
+            .map(|line| {
+                let lstart = t.line_to_char(line);
+                let lend = line_end(t, line);
+                let (start, start_col) = advance(t, lstart, lend, 0, self.left, tab);
+                let mut cols = vec![start_col];
+                let mut col = start_col;
+                let mut end = start;
+                for c in t.slice(start..lend).chars() {
+                    if col >= right {
+                        break;
+                    }
+                    col += cell_width(c, col, tab);
+                    end += 1;
+                    cols.push(col);
+                }
+                Window { lstart, lend, start, end, cols }
+            })
+            .collect();
+
+        // Highlight only those windows (adjacent ones in one go), and not lines too long to be
+        // worth colouring.
+        let spans = match &doc.syntax {
+            Some(syn) => {
+                let mut wanted: Vec<std::ops::Range<usize>> = Vec::new();
+                for w in &windows {
+                    if t.char_to_byte(w.lend) - t.char_to_byte(w.lstart) > LONG_LINE {
+                        continue;
+                    }
+                    let r = t.char_to_byte(w.start)..t.char_to_byte(w.end);
+                    match wanted.last_mut() {
+                        Some(prev) if r.start <= prev.end + 4096 => prev.end = r.end,
+                        _ => wanted.push(r),
+                    }
+                }
+                let mut v = Vec::new();
+                for r in wanted.into_iter().filter(|r| !r.is_empty()) {
+                    v.extend(syn.spans(&doc.text, r));
+                }
+                v
+            }
+            None => Vec::new(),
+        };
         let mut si = 0;
 
         let mk_text = |content: String, size: f32| text::Text {
@@ -408,12 +510,11 @@ where
             wrapping: text::Wrapping::None,
         };
 
-        for (row, line) in (first..last).enumerate() {
+        for (row, (line, w)) in (first..last).zip(&windows).enumerate() {
             let y = bounds.y + row as f32 * lh;
-            let lstart = t.line_to_char(line);
-            let lend = line_end(t, line);
+            let (lstart, lend) = (w.lstart, w.lend);
 
-            if line == cur_line && ranges.iter().all(|r| r.is_empty()) {
+            if line == cur_line && no_selection {
                 quad(
                     renderer,
                     Rectangle {
@@ -426,13 +527,19 @@ where
                 );
             }
 
-            for m in self.marks.iter().filter(|m| m.from <= lend && m.to > lstart || m.from == m.to && m.from == lstart) {
+            // Marks are sorted by start: only those that can reach this line are looked at.
+            let lo = self.marks.partition_point(|m| m.from + self.mark_len < lstart);
+            for m in self.marks[lo..]
+                .iter()
+                .take_while(|m| m.from <= lend)
+                .filter(|m| m.from <= lend && m.to > lstart || m.from == m.to && m.from == lstart)
+            {
                 let rect = if m.rows {
                     Some(Rectangle { x: bounds.x, y, width: bounds.width, height: lh })
                 } else {
-                    let a = nib_editor::document::visual_col(t, m.from.max(lstart), tab);
+                    let a = w.col(m.from.max(lstart), right);
                     // Past the end of the line: its newline, one cell.
-                    let b = if m.to > lend { nib_editor::document::visual_col(t, lend, tab) + 1 } else { nib_editor::document::visual_col(t, m.to, tab) };
+                    let b = if m.to > lend { w.col(lend, right) + 1 } else { w.col(m.to, right) };
                     let x0 = text_x + (a as f32 - self.left as f32) * cw;
                     let x1 = text_x + (b as f32 - self.left as f32) * cw;
                     Rectangle { x: x0, y, width: x1 - x0, height: lh }.intersection(&text_clip)
@@ -456,13 +563,14 @@ where
                 bounds,
             );
 
-            // Walk the line once: visual columns, selection runs, highlight runs.
-            let mut col = 0usize;
-            let mut byte = t.char_to_byte(lstart);
+            // Walk the window once: visual columns, selection runs, highlight runs.
+            let mut col = w.cols[0];
+            let mut byte = t.char_to_byte(w.start);
             let mut run = String::new();
-            let mut run_col = 0usize;
+            let mut run_col = col;
             let mut run_color = th.foreground;
             let mut sel_start: Option<usize> = None;
+            let mut ri = ranges.partition_point(|r| r.to() <= w.start);
             let flush =
                 |renderer: &mut Renderer, run: &mut String, run_col: usize, color: Color| {
                     if !run.is_empty()
@@ -479,19 +587,19 @@ where
                     }
                     run.clear();
                 };
-            for (i, ch) in t.slice(lstart..lend).chars().enumerate() {
-                let pos = lstart + i;
+            for (i, ch) in t.slice(w.start..w.end).chars().enumerate() {
+                let pos = w.start + i;
                 while si < spans.len() && spans[si].bytes.end <= byte {
                     si += 1;
                 }
                 let color = match spans.get(si) {
-                    Some(s) if s.bytes.start <= byte => s
-                        .scope
-                        .map(|h| th.scope(nib_syntax::scope_name(h)))
-                        .unwrap_or(th.foreground),
+                    Some(s) if s.bytes.start <= byte => s.scope.map_or(th.foreground, |h| th.highlight(h)),
                     _ => th.foreground,
                 };
-                let selected = ranges.iter().any(|r| r.contains(pos));
+                while ri < ranges.len() && ranges[ri].to() <= pos {
+                    ri += 1;
+                }
+                let selected = ranges.get(ri).is_some_and(|r| r.from() <= pos);
                 match (selected, sel_start) {
                     (true, None) => sel_start = Some(col),
                     (false, Some(s)) => {
@@ -500,11 +608,7 @@ where
                     }
                     _ => {}
                 }
-                let w = if ch == '\t' {
-                    tab - col % tab
-                } else {
-                    char_width(ch)
-                };
+                let cw_ = cell_width(ch, col, tab);
                 if color != run_color {
                     flush(renderer, &mut run, run_col, run_color);
                     run_col = col;
@@ -514,15 +618,16 @@ where
                     run_col = col;
                 }
                 if ch == '\t' {
-                    run.extend(std::iter::repeat_n(' ', w));
+                    run.extend(std::iter::repeat_n(' ', cw_));
                 } else if !ch.is_control() {
                     run.push(ch);
                 }
-                col += w;
+                col += cw_;
                 byte += ch.len_utf8();
             }
-            // Selected newline shows as one extra cell.
-            let nl_selected = lend < t.len_chars() && ranges.iter().any(|r| r.contains(lend));
+            // Selected newline shows as one extra cell (when the line's end is in view).
+            let at_end = w.end == lend;
+            let nl_selected = at_end && lend < t.len_chars() && selected_at(lend);
             match (sel_start, nl_selected) {
                 (Some(s), true) => {
                     self.sel_quad(renderer, &quad, text_x, y, s, col + 1, cw, lh, text_clip)
@@ -538,13 +643,14 @@ where
             flush(renderer, &mut run, run_col, run_color);
 
             // Git blame: past the line's end (and its selected newline), a few cells apart.
-            // A compiler's note likewise, in its own colour.
+            // A compiler's note likewise, in its own colour. Not when the end is off to the right.
             let after_end = self
                 .blame
                 .as_ref()
                 .filter(|(l, _)| *l == line)
                 .map(|(_, label)| (label, th.gutter))
-                .or_else(|| self.notes.iter().find(|(l, _, _)| *l == line).map(|(_, label, c)| (label, *c)));
+                .or_else(|| self.notes.iter().find(|(l, _, _)| *l == line).map(|(_, label, c)| (label, *c)))
+                .filter(|_| at_end);
             if let Some((label, color)) = after_end {
                 let at = col + BLAME_GAP;
                 if at >= self.left {
@@ -562,8 +668,16 @@ where
         let hi = if last >= nlines { t.len_chars() } else { t.line_to_char(last) };
         for r in ranges.iter().filter(|r| (lo..=hi).contains(&r.head)) {
             let line = t.char_to_line(r.head);
-            let col = nib_editor::document::visual_col(t, r.head, tab);
-            if line < first || line >= last || col < self.left {
+            if line < first || line >= last {
+                continue;
+            }
+            let w = &windows[line - first];
+            // Off to the left or the right of the view.
+            if r.head < w.start || r.head > w.end {
+                continue;
+            }
+            let col = w.col(r.head, right);
+            if col < self.left {
                 continue;
             }
             let x = text_x + (col - self.left) as f32 * cw;
@@ -618,6 +732,20 @@ where
 }
 
 impl<Message> EditorView<'_, Message> {
+    /// The word at (line, visual column): its line and first char. Not on a word: `None`.
+    fn word_at(&self, line: usize, col: usize) -> Option<(usize, usize)> {
+        let t = self.doc.text.slice(..);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let p = char_at_visual_col(t, line, col, self.doc.tab_width);
+        if !t.get_char(p).is_some_and(is_word) {
+            return None;
+        }
+        let lstart = t.line_to_char(line);
+        // Back to the word's start (not further than a long token's worth).
+        let start = (lstart.max(p.saturating_sub(256))..p).rev().take_while(|&i| is_word(t.char(i))).last().unwrap_or(p);
+        Some((line, start))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sel_quad<R: iced::advanced::Renderer>(
         &self,

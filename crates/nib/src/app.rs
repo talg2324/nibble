@@ -65,6 +65,8 @@ pub enum Message {
     /// From connection attempt `gen` (`connection.rs`); stale ones are dropped.
     Conn(u64, ConnEvent),
     SyntaxReady,
+    /// A background reparse landed (`syntax_follow`): show its colours.
+    SyntaxParsed,
     Key { chord: KeyChord, text: Option<String>, repeat: bool },
     KeyUp(Key),
     /// Window lost focus: a held key's release won't arrive.
@@ -523,6 +525,8 @@ pub struct App {
     /// What nibd was last told to watch (`ClientNotify::Watch`), on connection `gen`.
     watched: Option<(u64, Vec<String>)>,
     bench: Option<Bench>,
+    /// Waiting for a background reparse of an open file to land (`syntax_follow`).
+    syntax_wait: bool,
     headless: bool,
     code: code::State,
     search: search::State,
@@ -659,6 +663,7 @@ impl App {
             link: Link::Greeting,
             watched: None,
             bench: bench.then_some(Bench { frames: 0, started: None }),
+            syntax_wait: false,
             headless,
             code: Default::default(),
             search: Default::default(),
@@ -741,6 +746,28 @@ impl App {
             subs.push(iced::window::frames().map(|_| Message::Tick));
         }
         Subscription::batch(subs)
+    }
+
+    /// Edits reparse on a background thread: when one is running, wake up as it lands
+    /// (`Message::SyntaxParsed`), once for all tabs.
+    fn syntax_follow(&mut self) -> Task<Message> {
+        if self.syntax_wait {
+            return Task::none();
+        }
+        let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        for t in &self.tabs {
+            let tx = tx.clone();
+            self.syntax_wait |= t.doc.when_parsed(move || {
+                if let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) {
+                    let _ = tx.send(());
+                }
+            });
+        }
+        if !self.syntax_wait {
+            return Task::none();
+        }
+        Task::perform(rx, |_| Message::SyntaxParsed)
     }
 
     fn flash(&mut self, s: impl Into<String>, warn: bool) -> Task<Message> {
@@ -831,7 +858,7 @@ impl App {
         self.terms_sync();
         self.sync_watch();
         let derived = self.refresh_derived();
-        let task = Task::batch([task, derived, self.sync_preview(), self.pdf_tick()]);
+        let task = Task::batch([task, derived, self.sync_preview(), self.pdf_tick(), self.syntax_follow()]);
         crate::timing::report("update", &name, t0.elapsed(), nib_proto::timing::SLOW_UI);
         task
     }
@@ -872,6 +899,13 @@ impl App {
                     task = self.flash_warn(e.clone());
                 }
                 task
+            }
+            Message::SyntaxParsed => {
+                self.syntax_wait = false;
+                for t in &mut self.tabs {
+                    t.doc.poll_syntax();
+                }
+                Task::none()
             }
             Message::FlashExpired(seq) => {
                 if self.flash.as_ref().is_some_and(|f| f.2 == seq) {

@@ -11,9 +11,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
-use tree_house::highlighter::{Highlight, HighlightEvent, Highlighter};
+pub use tree_house::highlighter::Highlight;
+use tree_house::highlighter::{HighlightEvent, Highlighter};
 use tree_house::tree_sitter::{Grammar, InputEdit, Point};
 use tree_house::{InjectionLanguageMarker, Language, LanguageConfig, LanguageLoader};
+
+mod live;
+pub use live::{Failed, LiveSyntax};
 
 /// Highlight scopes nib understands. A capture like `function.builtin.special` resolves to the
 /// longest dotted prefix present here. Index in this slice == `Highlight::get()`.
@@ -497,7 +501,11 @@ pub struct Span {
 
 impl Syntax {
     pub fn new(text: &Rope, lang: Language) -> anyhow::Result<Self> {
-        let inner = tree_house::Syntax::new(text.slice(..), lang, PARSE_TIMEOUT, registry())
+        Self::with_timeout(text, lang, PARSE_TIMEOUT)
+    }
+
+    fn with_timeout(text: &Rope, lang: Language, timeout: Duration) -> anyhow::Result<Self> {
+        let inner = tree_house::Syntax::new(text.slice(..), lang, timeout, registry())
             .map_err(|e| anyhow::anyhow!("parse: {e:?}"))?;
         Ok(Self { inner, lang })
     }
