@@ -1473,6 +1473,14 @@ impl App {
         }
     }
 
+    /// End the reviewers of the agent with session `id` (what they reviewed landed; it goes on).
+    pub(super) fn ai_end_reviewers(&mut self, id: AiId) -> Task<Message> {
+        match self.ai.chats.iter().find(|c| matches!(c.session, Session::Ready(s) if s == id)) {
+            Some(c) => self.ai_review_end(c.key),
+            None => Task::none(),
+        }
+    }
+
     /// Say `text` to the agent with session `id`, as the user would, and show it in its chat.
     pub(super) fn ai_tell(&mut self, id: AiId, text: String) {
         let Some(i) = self.ai.chats.iter().position(|c| matches!(c.session, Session::Ready(s) if s == id)) else { return };
@@ -4101,6 +4109,48 @@ mod tests {
         assert_eq!(a.ai.chats.len(), 2);
         let _ = a.ai_kill(0);
         assert!(a.ai.chats.iter().all(|c| c.auto.reviews.is_none()));
+    }
+
+    /// Landing an agent's work ends its reviewers: land & keep going ends the one that signed
+    /// off (the next "done" gets a fresh review), and land & end ends every reviewer of it, one
+    /// it lost track of (replaced while it was starting) too.
+    #[test]
+    fn landing_an_agents_work_ends_its_reviewers() {
+        let (accept, keep) = if cfg!(target_os = "macos") { ("cmd+enter", "cmd+alt+enter") } else { ("ctrl+enter", "ctrl+alt+enter") };
+        let done = || AiEvent::Finished(nib_proto::AiFinished { asked: "Add a sum".into(), found: None, did: "Added sum()".into(), ..Default::default() });
+        let landing = |a: &App| a.pending.iter().find_map(|(id, p)| matches!(p, Pending::WorkLand { id: 7, .. }).then_some(*id));
+        let landed = |a: &mut App| {
+            let req = landing(a).expect("asked to land");
+            let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::GitRan { ok: true, output: "abc1234 Added sum()\nlanded nib/feat/sum on main".into() }) });
+        };
+        let mut a = chatting();
+        a.ai.chats[0].auto.level = "low".into();
+        say(&mut a, "add a sum");
+        let work = nib_proto::AiWork { branch: Some("nib/feat/sum".into()), dir: Some("/w/sum".into()), base: Some("main".into()), plan: None, review: None };
+        event(&mut a, 7, AiEvent::Work(work));
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, done());
+        let req = opening(&a).expect("the reviewer starts");
+        let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::AiOpened { id: 8 }) });
+        event(&mut a, 8, AiEvent::Review(nib_proto::AiReview::Approved { note: String::new(), threads: 0, open: 0 }));
+        assert!(a.ai.accepting && a.ai.chats.len() == 2);
+        // Land & keep going: the agent stays, its reviewer goes.
+        key(&mut a, keep);
+        landed(&mut a);
+        assert!(matches!(a.ai.session, Session::Ready(7)) && a.ai.chats.len() == 1, "the reviewer is ended");
+        assert!(a.ai.auto.reviewer.is_none() && a.ai.auto.end.is_none());
+        // Done again: a new reviewer, and (said done again while it starts) another, the first
+        // lost track of. Skipping ends the one it knows of; land & end ends the other too.
+        say(&mut a, "now a product");
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, done());
+        event(&mut a, 7, done());
+        assert_eq!(a.ai.chats.iter().filter(|c| c.auto.reviews.is_some()).count(), 2);
+        let _ = a.update(Message::Ai(Msg::ReviewSkip));
+        assert!(a.ai.accepting && a.ai.chats.len() == 2);
+        key(&mut a, accept);
+        landed(&mut a);
+        assert!(a.ai.chats.iter().all(|c| c.auto.reviews.is_none() && !matches!(c.session, Session::Ready(7))));
     }
 
     /// The reviewer's assistant, model and thinking level are picked in the auto-review pane:

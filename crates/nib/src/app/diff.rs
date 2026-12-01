@@ -585,13 +585,15 @@ impl App {
             )
         };
         let name = self.ai_set_note(id, note);
+        // What it reviewed landed: its reviewers end with that.
+        let end = self.ai_end_reviewers(id);
         if agent_of(self.diff.scope) == Some(id) {
             self.diff.review = Default::default();
             let _ = self.diff_scope(DiffScope::Agent(id));
         }
         self.diff.asking = None;
         let flash = self.flash_info(format!("landed {commit}; {} keeps going", name.unwrap_or_else(|| "the agent".into())));
-        Task::batch([flash, self.reload_clean_tabs(), self.tree_refresh(), self.diff_ask()])
+        Task::batch([end, flash, self.reload_clean_tabs(), self.tree_refresh(), self.diff_ask()])
     }
 
     /// ⌘↵ in the diff tab on the work of an agent that said it is done: accept it from here,

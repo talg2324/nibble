@@ -280,6 +280,23 @@ impl App {
         Task::batch([t, kill])
     }
 
+    /// The agent in chat `key` is ended or its work landed: every reviewer of it is ended (the
+    /// one it knows of, and any it lost track of, one replaced while it was starting), and its
+    /// review starts afresh the next time it says it is done.
+    pub(super) fn ai_review_end(&mut self, key: u64) -> Task<Message> {
+        if let Some(i) = self.ai_chat_ix(key) {
+            let a = &mut self.ai.chats[i].auto;
+            (a.reviewer, a.held, a.rounds, a.answering, a.end) = (None, None, 0, false, None);
+        }
+        let mut kills = Vec::new();
+        while let Some(j) = self.ai.chats.iter().position(|c| c.auto.reviews == Some(key)) {
+            // Not its reviewer any more: ending it leaves the agent alone.
+            self.ai.chats[j].auto.reviews = None;
+            kills.push(self.ai_kill(j));
+        }
+        Task::batch(kills)
+    }
+
     /// Chat `i`'s scrutiny level, saved as the one new agents start with.
     pub(super) fn ai_review_level(&mut self, i: usize, level: String) -> Task<Message> {
         if !REVIEW_LEVEL_NAMES.contains(&level.as_str()) {

@@ -509,7 +509,8 @@ impl App {
             self.ai.finished = None;
             self.ai.note = Some("(nib: the user accepted that part of your work as it is. Go on from there, and run `nib-mail done` again when the next part is done.)".to_string());
             let name = agent_name(&self.ai).unwrap_or_else(|| self.ai_name().to_string());
-            return self.flash_info(format!("accepted; {name} keeps going"));
+            let end = self.ai_review_end(self.ai.key);
+            return Task::batch([end, self.flash_info(format!("accepted; {name} keeps going"))]);
         }
         self.ai_kill(self.ai.cur)
     }
@@ -589,11 +590,10 @@ impl App {
             let stop = self.ai_follow_stop(true);
             return Task::batch([stop, self.ai_kill(i)]);
         }
-        // Its reviewer goes with it.
-        if let Some(j) = c.auto.reviewer.and_then(|k| self.ai.chats.iter().position(|x| x.key == k)) {
-            let key = c.key;
-            self.ai.chats[i].auto.reviewer = None;
-            let t = self.ai_kill(j);
+        // Its reviewers go with it.
+        let key = c.key;
+        if self.ai.chats.iter().any(|x| x.auto.reviews == Some(key)) {
+            let t = self.ai_review_end(key);
             let Some(i) = self.ai.chats.iter().position(|x| x.key == key) else { return t };
             return Task::batch([t, self.ai_kill(i)]);
         }
