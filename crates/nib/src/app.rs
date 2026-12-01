@@ -1735,6 +1735,9 @@ impl App {
         if self.focus == Focus::Main && self.code.modal() {
             return self.code_key(chord, text);
         }
+        if let Some(t) = self.ai_plan_send_key(chord) {
+            return t;
+        }
         let gesture = self.pane_gesture(chord, repeat);
         if self.keylog {
             eprintln!(

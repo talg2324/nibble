@@ -1507,17 +1507,19 @@ impl App {
         let plural = if n == 1 { "" } else { "s" };
         // Two ways it can end: approved, or sent back with what the user said. ↵ does whichever
         // applies; the other is a click away.
+        // ⌘↵ answers it from wherever the keys are, a comment half written included.
+        let send = if cfg!(target_os = "macos") { "⌘↵" } else { "ctrl+↵" };
         let mut keys = row![].spacing(12).align_y(Alignment::Center);
         if n > 0 || typed {
             let label = match (n, typed) {
-                (0, _) => "send back with your reply · ↵".to_string(),
-                (n, true) => format!("send back with {n} comment{plural} + your reply · ↵"),
-                (n, false) => format!("send back with {n} comment{plural} · ↵"),
+                (0, _) => format!("send back with your reply · ↵ {send}"),
+                (n, true) => format!("send back with {n} comment{plural} + your reply · ↵ {send}"),
+                (n, false) => format!("send back with {n} comment{plural} · ↵ {send}"),
             };
             keys = keys.push(answer_key(label, th.warn, Msg::Revise));
             keys = keys.push(answer_key("approve anyway", dim, Msg::Answer(true)));
         } else {
-            keys = keys.push(answer_key("approve · ↵", OK, Msg::Answer(true)));
+            keys = keys.push(answer_key(format!("approve · ↵ {send}"), OK, Msg::Answer(true)));
             keys = keys.push(button(text("send back").size(11).color(dim)).padding([2, 8]).style(move |_: &iced::Theme, _: button::Status| button::Style {
                 border: Border { color: Color { a: 0.5, ..dim }, width: 1.0, radius: 3.0.into() },
                 ..Default::default()

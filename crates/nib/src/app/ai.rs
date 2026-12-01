@@ -316,6 +316,12 @@ impl Chat {
     }
 }
 
+/// ⌘↵ (Ctrl+↵ off macOS), nib's "send": a plan waiting for approval is answered with it.
+fn is_send(chord: &KeyChord) -> bool {
+    let held = if cfg!(target_os = "macos") { chord.logo && !chord.ctrl } else { chord.ctrl };
+    held && chord.key == Key::Enter && !chord.alt && !chord.shift
+}
+
 /// A picture for a message, as PNG.
 #[derive(Clone)]
 pub struct Pic {
@@ -1057,7 +1063,9 @@ impl App {
     ///   being written every key goes to it: ↵ files it, ⇧↵ starts a new line, ⇧↑ / ⇧↓ take in
     ///   more rows, Esc drops it;
     /// - with nothing picked, ↵ approves, or sends the plan back once there are comments or
-    ///   words in the message box (a reply to the whole plan).
+    ///   words in the message box (a reply to the whole plan);
+    /// - ⌘↵ (Ctrl+↵ elsewhere) answers it whatever is picked or open: back with what was said
+    ///   (the comment being written too), or, with nothing said, approved.
     ///
     /// Nothing here refuses the plan without saying why: Esc only lets go. `None`: the key isn't
     /// the plan's (typing goes to the message box).
@@ -1068,14 +1076,12 @@ impl App {
         let command = self.keymap.lookup(&chord);
         let replied = !self.ai.input.trim().is_empty();
         let p = self.ai.asked_plan_mut()?;
-        // ⌘↵ (Ctrl+↵ elsewhere), nib's "send": the plan goes back with the comment being written
-        // and the reply typed, whatever is picked or open. It never approves.
-        let send = if cfg!(target_os = "macos") { chord.logo && !chord.ctrl } else { chord.ctrl };
-        if send && chord.key == Key::Enter && !chord.alt && !chord.shift {
+        if is_send(&chord) {
             if p.has_feedback() || replied {
                 return Some(self.ai_revise());
             }
-            return Some(self.flash_info("nothing to send back: ↑↓ and ↵ comment on rows, or type a reply; ↵ approves"));
+            self.ai_answer(true, None);
+            return Some(self.ai_scroll_to_end());
         }
         let vertical = match chord.key {
             Key::Up => Some(-1),
@@ -1113,6 +1119,18 @@ impl App {
         }
         // The transcript follows the cursor (or the comment just opened).
         Some(plan::reveal(p, TRANSCRIPT_ID, true))
+    }
+
+    /// ⌘↵ while the agents tab shows a plan waiting for approval but the keys are elsewhere
+    /// (the tree, a terminal, the toolbar): it answers the plan all the same, and the keys move
+    /// to the chat. Without this it would reach whatever has the keys, where it mostly does
+    /// nothing. (With the Review tab in front the agents tab isn't shown: ⌘↵ accepts there.)
+    pub(super) fn ai_plan_send_key(&mut self, chord: KeyChord) -> Option<Task<Message>> {
+        if !is_send(&chord) || self.focus == Focus::Ai || !self.ai.shown() || self.ai_history_front() || self.ai.panic.is_some() || self.ai.asked_plan().is_none() {
+            return None;
+        }
+        self.focus = Focus::Ai;
+        self.ai_plan_key(chord, None)
     }
 
     /// Answers given from outside (`nib ctl ai answer`), one per question: an option's number
@@ -3891,12 +3909,10 @@ mod tests {
         assert!(told.contains("On lines 3–5:\n> Why: slow.\n>\n> 1. Add a cache\nwhy a cache?\nmeasure first"), "{told}");
         assert_eq!(a.ai.plans["t4"].outcome, Some(Outcome::Revise));
         assert_eq!(a.ai.turns.last().map(|t| t.text.as_str()), Some("Sent the plan back with 1 comment."));
-        // E: ⌘↵ sends it back straight from a comment being written; with nothing to send it
-        // does nothing (it never approves).
+        // E: ⌘↵ sends it back straight from a comment being written; with nothing said it
+        // approves.
         let send = if cfg!(target_os = "macos") { "cmd+enter" } else { "ctrl+enter" };
         ask_plan(&mut a, 5);
-        key(&mut a, send);
-        assert!(a.ai.ask.is_some() && a.ai.plans["t5"].outcome.is_none(), "⌘↵ with nothing to send leaves the plan waiting");
         key(&mut a, "down");
         key(&mut a, "enter");
         type_str(&mut a, "why?");
@@ -3904,6 +3920,32 @@ mod tests {
         let told = a.ai.told.clone().unwrap();
         assert!(told.contains("On line 1:") && told.contains("why?"), "{told}");
         assert_eq!(a.ai.plans["t5"].outcome, Some(Outcome::Revise));
+        ask_plan(&mut a, 6);
+        key(&mut a, send);
+        assert_eq!(last_answer(&a), Some((true, vec![])));
+        assert_eq!(a.ai.plans["t6"].outcome, Some(Outcome::Approved));
+        // F: the keys elsewhere (a click in the tree, a terminal) while the plan shows: ⌘↵
+        // still answers it, and the keys come back to the chat. ↵ stays where the keys are.
+        ask_plan(&mut a, 7);
+        key(&mut a, "down");
+        key(&mut a, "enter");
+        type_str(&mut a, "too big");
+        key(&mut a, "enter");
+        a.focus = Focus::Tree;
+        key(&mut a, send);
+        assert_eq!(a.focus, Focus::Ai);
+        assert_eq!(a.ai.plans["t7"].outcome, Some(Outcome::Revise));
+        assert!(a.ai.told.clone().unwrap().contains("too big"));
+        ask_plan(&mut a, 8);
+        a.focus = Focus::Main;
+        key(&mut a, send);
+        assert_eq!(a.ai.plans["t8"].outcome, Some(Outcome::Approved));
+        // Not in front (another tab is): ⌘↵ is not the plan's.
+        ask_plan(&mut a, 9);
+        a.ai.front = false;
+        a.focus = Focus::Main;
+        key(&mut a, send);
+        assert!(a.ai.ask.is_some() && a.ai.plans["t9"].outcome.is_none());
     }
 
     #[test]
