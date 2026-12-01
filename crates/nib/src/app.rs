@@ -24,6 +24,7 @@ mod ssh;
 mod titlebar;
 mod tree;
 mod line_input;
+mod text_box;
 mod viewers;
 mod web;
 mod watch;

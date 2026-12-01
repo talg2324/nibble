@@ -161,11 +161,11 @@ pub(in crate::app) fn word_right(s: &str, i: usize) -> usize {
     i + skip + t.find(char::is_whitespace).unwrap_or(t.len())
 }
 
-pub(super) fn line_start(s: &str, i: usize) -> usize {
+pub(in crate::app) fn line_start(s: &str, i: usize) -> usize {
     s[..i].rfind('\n').map_or(0, |j| j + 1)
 }
 
-pub(super) fn line_end(s: &str, i: usize) -> usize {
+pub(in crate::app) fn line_end(s: &str, i: usize) -> usize {
     s[i..].find('\n').map_or(s.len(), |j| i + j)
 }
 
@@ -176,7 +176,7 @@ fn column_at(s: &str, start: usize, n: usize) -> usize {
 }
 
 /// Same column on the line above; on the first line, the start of the text.
-pub(super) fn up(s: &str, i: usize) -> usize {
+pub(in crate::app) fn up(s: &str, i: usize) -> usize {
     let start = line_start(s, i);
     if start == 0 {
         return 0;
@@ -186,7 +186,7 @@ pub(super) fn up(s: &str, i: usize) -> usize {
 }
 
 /// Same column on the line below; on the last line, the end of the text.
-pub(super) fn down(s: &str, i: usize) -> usize {
+pub(in crate::app) fn down(s: &str, i: usize) -> usize {
     let end = line_end(s, i);
     if end == s.len() {
         return s.len();

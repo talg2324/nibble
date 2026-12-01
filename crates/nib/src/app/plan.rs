@@ -313,7 +313,7 @@ impl Plan {
         self.comments.draft.as_ref()?;
         self.settle();
         let d = self.comments.draft.take().filter(|d| !d.blank())?;
-        Some((d.start_line, d.end_line, lines_of(&self.text, d.start_line, d.end_line), d.body.trim().to_string()))
+        Some((d.start_line, d.end_line, lines_of(&self.text, d.start_line, d.end_line), d.body.as_str().trim().to_string()))
     }
 
     /// Show `list` as the filed comments (nibdiff: those of the agent's review that are on the
@@ -493,7 +493,7 @@ impl Look {
         style.inline_code_font = mono;
         style.code_block_font = mono;
         Look {
-            comment: comment::view::Look { fg: th.foreground, dim: th.dim, accent: th.accent, divider: th.divider, size: size - 1.0 },
+            comment: comment::view::Look { fg: th.foreground, dim: th.dim, accent: th.accent, divider: th.divider, selection: th.selection, size: size - 1.0 },
             markdown: markdown::Settings::with_text_size(size, style),
             mono,
             lit: Color { a: 0.35, ..th.selection },
@@ -744,7 +744,7 @@ mod tests {
         p.step(-1, false);
         p.enter();
         assert_eq!(p.comments.draft.as_ref().map(|d| d.body.as_str()), Some("why not memoize?"));
-        p.comments.draft.as_mut().unwrap().body.clear();
+        p.comments.draft.as_mut().unwrap().body = Default::default();
         p.save();
         assert!(p.comments.is_empty());
         // A click picks; a second click on it opens a comment.

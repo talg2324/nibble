@@ -1,11 +1,14 @@
 //! Comments on lines of a text: a plan an agent asks to have approved, a diff (nibdiff). The
-//! model and the draft being written know nothing of Iced, so a custom widget (the diff grid)
-//! can use them as they are; `view` draws them with stock widgets where those fit.
+//! model and the draft being written (its text in a `TextBox`, with a caret and selection) can
+//! be used as they are by a custom widget (the diff grid); `view` draws them with stock widgets
+//! where those fit.
 //!
 //! Lines are 1-based and both ends are included, counted in the text the comment is on. The
 //! field names are the ones the review store uses (`start_line`, `end_line`, `anchor`, …).
 
 use serde_json::{json, Value};
+
+use super::text_box::TextBox;
 
 /// Who wrote what the user writes.
 pub const USER: &str = "user";
@@ -64,14 +67,15 @@ pub struct Draft {
     pub start_line: u32,
     pub end_line: u32,
     from: (u32, u32),
-    pub body: String,
+    /// What is written so far, with its caret: the keys edit it (`TextBox::key`).
+    pub body: TextBox,
     /// The comment it edits (out of the list while it is open; back as it was on cancel).
     editing: Option<Comment>,
 }
 
 impl Draft {
     pub fn new(start_line: u32, end_line: u32) -> Self {
-        Draft { start_line, end_line, from: (start_line, end_line), body: String::new(), editing: None }
+        Draft { start_line, end_line, from: (start_line, end_line), body: TextBox::default(), editing: None }
     }
 
     /// Stretch the range from where it was opened to take in `start..=end`, or shrink it back
@@ -86,33 +90,22 @@ impl Draft {
     }
 
     pub fn blank(&self) -> bool {
-        self.body.trim().is_empty()
+        self.body.as_str().trim().is_empty()
     }
 
+    /// `s` in at the caret (a paste, a new line), in place of what's selected.
     pub fn insert(&mut self, s: &str) {
-        self.body.push_str(&s.replace("\r\n", "\n"));
-    }
-
-    pub fn backspace(&mut self) {
-        self.body.pop();
-    }
-
-    /// Take back the last word (and the spaces after it).
-    pub fn backspace_word(&mut self) {
-        let kept = self.body.trim_end().len();
-        self.body.truncate(kept);
-        let cut = self.body.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-        self.body.truncate(cut);
-    }
-
-    /// Take back the line being written.
-    pub fn backspace_line(&mut self) {
-        let cut = self.body.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
-        self.body.truncate(cut);
+        self.body.insert(s);
     }
 
     pub fn json(&self) -> Value {
-        json!({ "start_line": self.start_line, "end_line": self.end_line, "body": self.body, "editing": self.editing.as_ref().map(|c| c.id.as_str()) })
+        json!({
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "body": self.body.as_str(),
+            "caret": self.body.caret(),
+            "editing": self.editing.as_ref().map(|c| c.id.as_str()),
+        })
     }
 }
 
@@ -169,7 +162,7 @@ impl Comments {
                 c.start_line = d.start_line;
                 c.end_line = d.end_line;
                 c.anchor = anchor;
-                c.body = d.body.trim().to_string();
+                c.body = d.body.as_str().trim().to_string();
                 c.drifted = false;
                 c
             }
@@ -180,7 +173,7 @@ impl Comments {
                     start_line: d.start_line,
                     end_line: d.end_line,
                     anchor,
-                    body: d.body.trim().to_string(),
+                    body: d.body.as_str().trim().to_string(),
                     author: USER.into(),
                     resolved: false,
                     drifted: false,
@@ -208,7 +201,7 @@ impl Comments {
         }
         let Some(i) = self.list.iter().position(|c| c.id == id) else { return };
         let c = self.list.remove(i);
-        self.draft = Some(Draft { start_line: c.start_line, end_line: c.end_line, from: (c.start_line, c.end_line), body: c.body.clone(), editing: Some(c) });
+        self.draft = Some(Draft { start_line: c.start_line, end_line: c.end_line, from: (c.start_line, c.end_line), body: TextBox::from(c.body.clone()), editing: Some(c) });
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -241,8 +234,9 @@ impl Comments {
 
 pub mod view {
     use super::{Comment, Draft};
-    use iced::widget::{button, column, container, row, space, text};
-    use iced::{Alignment, Border, Color, Element, Length};
+    use iced::widget::{button, column, container, rich_text, row, space, span, text};
+    use iced::widget::text::Span;
+    use iced::{Alignment, Border, Color, Element, Font, Length};
 
     /// The colours and type comments are drawn in.
     #[derive(Debug, Clone, Copy)]
@@ -252,6 +246,8 @@ pub mod view {
         pub accent: Color,
         /// A resolved comment's outline.
         pub divider: Color,
+        /// Behind the text selected in the comment being written.
+        pub selection: Color,
         pub size: f32,
     }
 
@@ -303,13 +299,15 @@ pub mod view {
         card(body.into(), if c.resolved { look.divider } else { Color { a: 0.45, ..look.accent } }, look)
     }
 
-    /// The comment being written: its words so far with a caret, and how to file or drop it.
+    /// The comment being written: its words so far with the caret and what's selected, and how
+    /// to file or drop it.
     pub fn draft<'a, M: Clone + 'a>(d: &'a Draft, look: Look, save: M, cancel: M) -> Element<'a, M> {
         let head = row![text("your comment").size(look.size - 2.0).color(look.accent), text(d.lines()).size(look.size - 2.0).color(look.dim)].spacing(8);
-        let words: Element<'a, M> = if d.body.is_empty() {
-            row![text("▏").size(look.size).color(look.accent), text("Write a comment…").size(look.size).color(look.dim)].into()
+        let words: Element<'a, M> = if d.body.as_str().is_empty() {
+            let empty: [Span<'a, (), Font>; 2] = [span("▏").color(look.accent), span("Write a comment…").color(look.dim)];
+            rich_text(empty).size(look.size).into()
         } else {
-            text(format!("{}▏", d.body)).size(look.size).color(look.fg).into()
+            rich_text(d.body.spans(true, look.fg, look.accent, look.selection)).size(look.size).width(Length::Fill).into()
         };
         let keys = row![
             link("comment · ↵", look.accent, look, save),
@@ -360,19 +358,8 @@ mod tests {
         c.cancel();
         assert_eq!(c.list()[1].body, "too vague", "cancel puts it back as it was");
         c.edit(&id, anchor);
-        c.draft.as_mut().unwrap().body.clear();
+        c.draft.as_mut().unwrap().body = TextBox::default();
         c.save(anchor);
         assert_eq!(c.len(), 1, "emptied while edited: removed");
-    }
-
-    #[test]
-    fn taking_words_back() {
-        let mut d = Draft::new(1, 1);
-        d.insert("one two  ");
-        d.backspace_word();
-        assert_eq!(d.body, "one ");
-        d.insert("\nthree four");
-        d.backspace_line();
-        assert_eq!(d.body, "one \n");
     }
 }

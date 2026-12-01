@@ -13,10 +13,10 @@
 
 use super::act::Act;
 use super::ink::{self, Ink};
-use super::caret::next_char;
 use super::select::{plain_block, Blocks};
 use super::{compose, wait, Chat, Effort, Msg, Session, Side, Step, Turn, Who, TRANSCRIPT_ID};
 use crate::app::plan::{self, Outcome, PlanMsg};
+use crate::app::text_box;
 use crate::app::{async_sleep, App, Focus, Message};
 use iced::advanced::widget::{operate, operation, Id as WidgetId};
 
@@ -30,7 +30,6 @@ const MARK_WIDTH: f32 = 18.0;
 const PICTURE_HEIGHT: f32 = 360.0;
 use iced::widget::text::Span;
 use iced::widget::{button, column, container, markdown, mouse_area, pick_list, responsive, rich_text, row, scrollable, space, span, stack, svg, text, tooltip};
-use iced::gradient::Linear;
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Task};
 use nib_editor::keymap::KeyChord;
 use nib_editor::Command;
@@ -2137,49 +2136,7 @@ impl App {
             let caret: Span<'_, (), Font> = span("▏").color(if focused { accent } else { Color::TRANSPARENT });
             rich_text([caret, span(caption).color(dim)]).size(size).width(Length::Fill).into()
         } else {
-            // The caret is drawn on the text, so it stays beside its character wherever the text
-            // wraps (a widget beside the text gets pushed to the right edge once it wraps). It's a
-            // stripe on the left edge of the character after it, not a glyph of its own: a glyph
-            // takes a cell and pushes the rest of the line over each time the caret moves.
-            let (s, i) = (ai.input.as_str(), ai.caret());
-            let (a, b) = ai.selection().unwrap_or((i, i));
-            let sel = th.selection;
-            fn run<'s>(t: &'s str, on: bool, fg: Color, sel: Color) -> Span<'s, (), Font> {
-                let p = span(t).color(fg);
-                if on { p.background(sel) } else { p }
-            }
-            let piece = |t, on| run(t, on, fg, sel);
-            let bar = |on: bool| {
-                let under = if on { sel } else { Color::TRANSPARENT };
-                let g = Linear::new(std::f32::consts::FRAC_PI_2).add_stop(0.0, accent).add_stop(0.2, accent).add_stop(0.201, under).add_stop(1.0, under);
-                Background::Gradient(g.into())
-            };
-            let mut spans = vec![piece(&s[..a], false)];
-            let mut placed = !focused;
-            for (lo, hi, on) in [(a, b, true), (b, s.len(), false)] {
-                let t = &s[lo..hi];
-                if t.is_empty() {
-                    continue;
-                }
-                if placed || lo != i {
-                    spans.push(piece(t, on));
-                    continue;
-                }
-                placed = true;
-                let n = next_char(t, 0);
-                if &t[..n] == "\n" {
-                    // End of a line: nothing after it to push over, and a newline has no width to draw on.
-                    spans.push(span("▏").color(accent));
-                    spans.push(piece(t, on));
-                } else {
-                    spans.push(piece(&t[..n], on).background(bar(on)));
-                    spans.push(piece(&t[n..], on));
-                }
-            }
-            if !placed {
-                // At the very end of the text.
-                spans.push(span("▏").color(accent));
-            }
+            let spans = text_box::spans(&ai.input, ai.caret(), ai.selection(), focused, fg, accent, th.selection);
             rich_text(spans).size(size).width(Length::Fill).into()
         };
         // Taller than the box can show, the message scrolls inside it; `ai_follow_caret` keeps the

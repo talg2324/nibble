@@ -28,6 +28,7 @@ mod wait;
 use super::viewers::PreviewImage;
 use super::plan::{self, Outcome, Plan, PlanMsg};
 use super::line_input::{History, LineInput};
+use super::text_box;
 use super::{App, Focus, Message, Pending};
 use crate::links;
 use crate::math;
@@ -1195,7 +1196,8 @@ impl App {
     /// - ↑ / ↓ move a cursor over its rows, ⇧ takes in more rows, Esc lets go of them;
     /// - ↵ on picked rows opens a comment on them (or the one there, to change it); while one is
     ///   being written every key goes to it: ↵ files it, ⇧↵ starts a new line, ⇧↑ / ⇧↓ take in
-    ///   more rows, Esc drops it;
+    ///   more rows, Esc drops it; the rest edit it as in the message box (the caret moves with
+    ///   the arrows, by words and lines, ⇧ selects, ⌫ / ⌦ by character, word or line);
     /// - with nothing picked, ↵ approves, or sends the plan back once there are comments or
     ///   words in the message box (a reply to the whole plan);
     /// - ⌘↵ (Ctrl+↵ elsewhere) answers it whatever is picked or open: back with what was said
@@ -1207,7 +1209,7 @@ impl App {
         let held = chord.ctrl || chord.logo;
         let plain = !held && !chord.alt;
         let empty = self.ai.input.is_empty() && self.ai.images.is_empty();
-        let command = self.keymap.lookup(&chord);
+        let command = self.box_command(&chord);
         let replied = !self.ai.input.trim().is_empty();
         let p = self.ai.asked_plan_mut()?;
         if is_send(&chord) {
@@ -1227,15 +1229,13 @@ impl App {
                 Key::Esc => p.cancel(),
                 Key::Enter if chord.shift => d.insert("\n"),
                 Key::Enter if plain => p.save(),
-                Key::Backspace if held => d.backspace_line(),
-                Key::Backspace if chord.alt => d.backspace_word(),
-                Key::Backspace => d.backspace(),
                 _ if vertical.is_some() && chord.shift && plain => p.step(vertical.unwrap(), true),
-                _ => match command {
-                    Some(Command::Paste) => return Some(paste()),
-                    Some(c) if super::app_wide(c) => return Some(self.exec(c)),
-                    _ if !held => d.insert(&text.unwrap_or_default().chars().filter(|c| !c.is_control()).collect::<String>()),
-                    _ => {}
+                _ => match text_box::clip_key(&mut d.body, &chord, command, text, paste) {
+                    Some(t) => return Some(Task::batch([t, plan::reveal(p, TRANSCRIPT_ID, true)])),
+                    None => match command {
+                        Some(c) if super::app_wide(c) => return Some(self.exec(c)),
+                        _ => {}
+                    },
                 },
             }
             // The comment being written (or the row it was filed from) stays in view.
@@ -3006,54 +3006,14 @@ impl App {
             Key::PageDown if !chord.shift => return scroll(300.0),
             _ => {
                 let (s, i, sel) = (self.ai.input.as_str(), self.ai.caret(), self.ai.selection());
-                let cmd = self.keymap.lookup(&chord).or_else(|| {
-                    // Ctrl(+Shift)+←/→ on macOS isn't bound (the editor has ⌥ for words), but in a
-                    // message box people reach for it the way they would elsewhere: a word.
-                    let arrow = matches!(chord.key, Key::Left | Key::Right);
-                    (cfg!(target_os = "macos") && arrow && chord.ctrl && !chord.logo && !chord.alt)
-                        .then(|| self.keymap.lookup(&KeyChord { ctrl: false, alt: true, ..chord }))
-                        .flatten()
-                });
+                let cmd = self.box_command(&chord);
                 // Where a move key takes the caret, and whether it drags the selection along.
-                let to = match cmd {
-                    // With something selected, ← / → land on its edge.
-                    Some(Command::MoveLeft) => Some((sel.map_or_else(|| caret::prev_char(s, i), |(a, _)| a), false)),
-                    Some(Command::MoveRight) => Some((sel.map_or_else(|| caret::next_char(s, i), |(_, b)| b), false)),
-                    Some(Command::MoveUp) => Some((caret::up(s, i), false)),
-                    Some(Command::MoveDown) => Some((caret::down(s, i), false)),
-                    Some(Command::MoveWordLeft) => Some((caret::word_left(s, i), false)),
-                    Some(Command::MoveWordRight) => Some((caret::word_right(s, i), false)),
-                    Some(Command::MoveLineStart) => Some((caret::line_start(s, i), false)),
-                    Some(Command::MoveLineEnd) => Some((caret::line_end(s, i), false)),
-                    Some(Command::MoveDocStart) => Some((0, false)),
-                    Some(Command::MoveDocEnd) => Some((s.len(), false)),
-                    Some(Command::SelectLeft) => Some((caret::prev_char(s, i), true)),
-                    Some(Command::SelectRight) => Some((caret::next_char(s, i), true)),
-                    Some(Command::SelectUp) => Some((caret::up(s, i), true)),
-                    Some(Command::SelectDown) => Some((caret::down(s, i), true)),
-                    Some(Command::SelectWordLeft) => Some((caret::word_left(s, i), true)),
-                    Some(Command::SelectWordRight) => Some((caret::word_right(s, i), true)),
-                    Some(Command::SelectLineStart) => Some((caret::line_start(s, i), true)),
-                    Some(Command::SelectLineEnd) => Some((caret::line_end(s, i), true)),
-                    Some(Command::SelectDocStart | Command::SelectPageUp) => Some((0, true)),
-                    Some(Command::SelectDocEnd | Command::SelectPageDown) => Some((s.len(), true)),
-                    _ => None,
-                };
-                if let Some((to, extend)) = to {
+                if let Some((to, extend)) = cmd.and_then(|c| text_box::motion(c, s, i, sel)) {
                     self.ai.move_to(to, extend);
                     return Task::none();
                 }
                 // Where a delete key takes out text to.
-                let del = match chord.key {
-                    // Cmd+Backspace: to the start of the line, like a text field on macOS.
-                    Key::Backspace if chord.logo => Some(caret::line_start(s, i)),
-                    // Alt/Ctrl+Backspace: the word before the caret, like a shell.
-                    Key::Backspace if held || chord.alt => Some(caret::word_left(s, i)),
-                    Key::Backspace => Some(caret::prev_char(s, i)),
-                    Key::Delete if held || chord.alt => Some(caret::word_right(s, i)),
-                    Key::Delete => Some(caret::next_char(s, i)),
-                    _ => None,
-                };
+                let del = text_box::deletion(&chord, s, i);
                 if let Some(to) = del {
                     self.ai.delete_to(to);
                     return Task::none();
@@ -4361,6 +4321,39 @@ mod tests {
         // A plan after an approved one is a new plan, not a version of it.
         ask_plan(&mut a, 4, "# Cache\n\n1. Something else");
         assert_eq!(a.ai_state_json()["plan"]["changed"], json!([]));
+    }
+
+    #[test]
+    fn a_plan_comment_is_edited_like_the_message_box() {
+        const PLAN: &str = "# Cache\n\nWhy: slow.\n\n1. Add a cache\n2. Use it";
+        let mut a = chatting();
+        say(&mut a, "plan it");
+        let input = json!({ "plan": PLAN }).to_string();
+        event(&mut a, 7, step("t1", AiStepKind::Other { tool: PLAN_TOOL.into(), input }));
+        event(&mut a, 7, AiEvent::Ask(AiAsk { request: "r1".into(), step: Some("t1".into()), tool: PLAN_TOOL.into(), what: PLAN.into(), questions: vec![] }));
+        let draft = |a: &App| a.ai_state_json()["plan"]["draft"].clone();
+        let word = if cfg!(target_os = "macos") { "alt" } else { "ctrl" };
+        key(&mut a, "down");
+        key(&mut a, "enter");
+        type_str(&mut a, "why a cache?");
+        // Two words back, typed there; a word selected and typed over.
+        key(&mut a, &format!("{word}+left"));
+        key(&mut a, &format!("{word}+left"));
+        type_str(&mut a, "use ");
+        key(&mut a, &format!("shift+{word}+right"));
+        type_str(&mut a, "the");
+        assert_eq!(draft(&a)["body"], "why use the cache?");
+        assert_eq!(draft(&a)["caret"], "why use the".len());
+        // ⌦ and ⌫ at the caret, not at the end.
+        key(&mut a, "delete");
+        key(&mut a, "backspace");
+        assert_eq!(draft(&a)["body"], "why use thcache?");
+        // ⇧↓ still takes in more rows, and the message box is untouched.
+        key(&mut a, "shift+down");
+        assert_eq!(draft(&a)["end_line"], 3);
+        assert!(a.ai.input.is_empty());
+        key(&mut a, "enter");
+        assert_eq!(a.ai_state_json()["plan"]["comments"][0]["body"], "why use thcache?");
     }
 
     #[test]

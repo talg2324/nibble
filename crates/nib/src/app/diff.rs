@@ -9,6 +9,7 @@
 
 use super::comment::{Comment, Draft, Reply};
 use super::plan::{self, Plan, PlanMsg};
+use super::text_box;
 use super::{async_sleep, App, Focus, Message, Pending};
 use crate::diff_view::{blend, status_word, DiffEvent, DiffView, Paint, Row, Talk};
 use helix_core::Rope;
@@ -216,6 +217,13 @@ pub enum Msg {
     SendReview,
     /// A land button: accept the work that shows and end its agent, or (`true`) keep it.
     Land(bool),
+    /// The clipboard's text, for the comment being written.
+    Pasted(Option<String>),
+}
+
+/// Ask for the clipboard's text, for the comment being written (`Msg::Pasted`).
+fn diff_paste() -> Task<Message> {
+    crate::clipboard::read().map(|t| Message::Diff(Msg::Pasted(t)))
 }
 
 impl App {
@@ -434,7 +442,7 @@ impl App {
 
     /// A key while a comment is being typed.
     fn diff_writing_key(&mut self, chord: KeyChord, text: Option<String>) -> Task<Message> {
-        let held = chord.ctrl || chord.logo;
+        let cmd = self.box_command(&chord);
         let Some(w) = &mut self.diff.writing else { return Task::none() };
         match chord.key {
             Key::Esc => {
@@ -450,7 +458,7 @@ impl App {
                     return self.flash_info("type the comment first (esc: cancel)");
                 }
                 let w = self.diff.writing.take().expect("checked above");
-                let (start_line, end_line, body) = (w.draft.start_line, w.draft.end_line, w.draft.body.clone());
+                let (start_line, end_line, body) = (w.draft.start_line, w.draft.end_line, w.draft.body.as_str().to_string());
                 let op = match w.on.clone() {
                     On::Reply { to } => ReviewOp::Reply { to, body },
                     On::Whole => ReviewOp::Comment(ReviewComment { body, ..Default::default() }),
@@ -461,19 +469,39 @@ impl App {
                 self.diff.cursor = w.back.min(self.diff.rows.len().saturating_sub(1));
                 return self.diff_review_edit(op);
             }
-            Key::Backspace if held => w.draft.backspace_line(),
-            Key::Backspace if chord.alt => w.draft.backspace_word(),
-            Key::Backspace => w.draft.backspace(),
-            _ if !held => {
-                let typed: String = text.unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
-                w.draft.insert(&typed);
+            _ => {
+                if let Some(t) = text_box::clip_key(&mut w.draft.body, &chord, cmd, text.as_deref(), diff_paste) {
+                    let ui = &mut self.diff;
+                    ui.rebuild();
+                    ui.show_draft();
+                    return t;
+                }
             }
-            _ => {}
         }
         let ui = &mut self.diff;
         ui.rebuild();
         ui.show_draft();
         Task::none()
+    }
+
+    /// The clipboard's text, asked for with Paste while a comment is being written: in at its
+    /// caret.
+    fn diff_pasted(&mut self, t: Option<String>) -> Task<Message> {
+        let Some(t) = t else { return Task::none() };
+        if let Some(w) = self.diff.writing.as_mut() {
+            w.draft.insert(&t);
+            let ui = &mut self.diff;
+            ui.rebuild();
+            ui.show_draft();
+            return Task::none();
+        }
+        match self.diff.plan.as_mut().and_then(|p| p.plan.comments.draft.as_mut()) {
+            Some(d) => {
+                d.insert(&t);
+                self.diff_plan_reveal()
+            }
+            None => Task::none(),
+        }
     }
 
     /// The comment the cursor is in.
@@ -695,6 +723,7 @@ impl App {
     /// opens it again, ⌫ takes back one not sent yet. `None`: the key isn't the pane's.
     fn diff_plan_key(&mut self, chord: KeyChord, text: Option<&str>) -> Option<Task<Message>> {
         let held = chord.ctrl || chord.logo;
+        let cmd = self.box_command(&chord);
         let ui = &mut self.diff;
         if agent_of(ui.scope).is_none() || !ui.plan_shown() {
             return None;
@@ -711,12 +740,12 @@ impl App {
                 Key::Esc => ui.plan_cancel(),
                 Key::Enter if chord.shift => d.insert("\n"),
                 Key::Enter => return Some(self.diff_plan_save()),
-                Key::Backspace if held => d.backspace_line(),
-                Key::Backspace if chord.alt => d.backspace_word(),
-                Key::Backspace => d.backspace(),
                 _ if by.is_some() && chord.shift && !held && !chord.alt && p.answering.is_none() => p.plan.step(by.unwrap(), true),
-                _ if !held => d.insert(&text.unwrap_or_default().chars().filter(|c| !c.is_control()).collect::<String>()),
-                _ => {}
+                _ => {
+                    if let Some(t) = text_box::clip_key(&mut d.body, &chord, cmd, text, diff_paste) {
+                        return Some(Task::batch([t, self.diff_plan_reveal()]));
+                    }
+                }
             }
             return Some(self.diff_plan_reveal());
         }
@@ -812,6 +841,7 @@ impl App {
             Msg::Scope(s) => return self.diff_scope(s),
             Msg::SendReview => return self.diff_review_edit(ReviewOp::Send),
             Msg::Land(keep) => return self.diff_accept(keep),
+            Msg::Pasted(t) => return self.diff_pasted(t),
             Msg::Fold(g) => {
                 let open = self.diff_group_open(g);
                 if let Some(f) = self.diff.folds.get_mut(g) {
@@ -1663,10 +1693,10 @@ impl View {
             On::Lines { .. } => format!("comment on {}", w.draft.lines()),
         };
         let mut rows = vec![(Talk::Head, what)];
-        let mut body = wrap(&w.draft.body, width);
-        if let Some(last) = body.last_mut() {
-            last.push('▏');
-        }
+        // The caret where it is in the text (the grid draws no selection).
+        let mut with_caret = w.draft.body.as_str().to_string();
+        with_caret.insert(w.draft.body.caret(), '▏');
+        let body = wrap(&with_caret, width);
         rows.extend(body.into_iter().map(|l| (Talk::Draft, l)));
         rows.push((Talk::Hint, "↵ save · ⇧↵ new line · esc cancel".to_string()));
         for (kind, text) in rows {
@@ -2019,7 +2049,16 @@ mod tests {
         for c in "why j".chars() {
             let _ = a.update(Message::Key { chord: KeyChord::new(Key::Char(c)), text: Some(c.to_string()), repeat: false });
         }
-        assert_eq!(a.diff.writing.as_ref().unwrap().draft.body, "why j");
+        assert_eq!(a.diff.writing.as_ref().unwrap().draft.body.as_str(), "why j");
+        // The caret moves: a word back, typed there, and back to the end.
+        let word = if cfg!(target_os = "macos") { "alt" } else { "ctrl" };
+        key(&mut a, &format!("{word}+left"));
+        for c in "not ".chars() {
+            let _ = a.update(Message::Key { chord: KeyChord::new(Key::Char(c)), text: Some(c.to_string()), repeat: false });
+        }
+        key(&mut a, &format!("{word}+backspace"));
+        assert_eq!(a.diff.writing.as_ref().unwrap().draft.body.as_str(), "why j");
+        assert_eq!(a.diff_json()["writing"]["draft"]["caret"], 4);
         key(&mut a, "enter");
         assert!(a.diff.writing.is_none() && reviews(&a) == 1);
 
@@ -2090,7 +2129,16 @@ mod tests {
         assert_eq!(a.diff.cursor, 0);
         assert_eq!(a.diff_json()["plan"]["draft"]["start_line"], 5);
         typed(&mut a, "why j");
-        assert_eq!(a.diff_json()["plan"]["draft"], json!({ "start_line": 5, "end_line": 6, "body": "why j", "editing": null }));
+        assert_eq!(a.diff_json()["plan"]["draft"], json!({ "start_line": 5, "end_line": 6, "body": "why j", "caret": 5, "editing": null }));
+        // Edited mid-text like any text box: ⇧← selects, typing replaces it.
+        key(&mut a, "left");
+        key(&mut a, "shift+left");
+        typed(&mut a, "x");
+        assert_eq!((a.diff_json()["plan"]["draft"]["body"].as_str(), a.diff_json()["plan"]["draft"]["caret"].as_u64()), (Some("whyxj"), Some(4)));
+        key(&mut a, "left");
+        typed(&mut a, " ");
+        key(&mut a, "delete");
+        assert_eq!(a.diff_json()["plan"]["draft"]["body"], "why j");
         // The plan is read again as it was (the agent recorded it twice): nothing is lost.
         let _ = a.on_diff_plan(3, 8, Ok(Response::WorkPlan(Some(PLAN.into()))));
         assert_eq!(a.diff.plan.as_ref().map(|p| (p.stamp, p.plan.comments.draft.is_some())), Some((8, true)));
