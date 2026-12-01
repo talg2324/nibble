@@ -71,6 +71,8 @@ pub enum Message {
     KeyUp(Key),
     /// Window lost focus: a held key's release won't arrive.
     Blur,
+    /// Window got focus back.
+    Focused,
     View(ViewEvent),
     Term(u64, TermEvent),
     Pasted(Option<String>),
@@ -536,6 +538,8 @@ pub struct App {
     /// Waiting for a background reparse of an open file to land (`syntax_follow`).
     syntax_wait: bool,
     headless: bool,
+    /// The window is in the background (another app has focus): git is not polled then.
+    away: bool,
     code: code::State,
     search: search::State,
     /// The command palette, while it is open.
@@ -671,6 +675,7 @@ impl App {
             link: Link::Greeting,
             watched: None,
             bench: bench.then_some(Bench { frames: 0, started: None }),
+            away: false,
             syntax_wait: false,
             headless,
             code: Default::default(),
@@ -733,6 +738,7 @@ impl App {
         });
         let blur = iced::event::listen_with(|ev, _, _| match ev {
             iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Blur),
+            iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focused),
             // The window moved to a screen of another density: web tabs are drawn at it.
             iced::Event::Window(iced::window::Event::Rescaled(s)) => Some(Message::Web(web::Msg::Scale(s))),
             iced::Event::Window(iced::window::Event::FileHovered(_)) => Some(Message::Drop(drop::Msg::Hovered)),
@@ -936,8 +942,10 @@ impl App {
             Message::Blur => {
                 self.leader = None;
                 self.held.clear();
+                self.away = true;
                 Task::none()
             }
+            Message::Focused => self.on_focused(),
             Message::View(ev @ (ViewEvent::Hover { .. } | ViewEvent::HoverEnd)) => self.on_hover(ev),
             Message::View(ev) => {
                 if !matches!(ev, ViewEvent::Resized { .. }) {
@@ -1028,7 +1036,7 @@ impl App {
             Message::DeriveDue(id, version) => self.on_derive_due(id, version),
             Message::Derived(id, built) => self.on_derived(id, built),
             Message::Tick => Task::batch([self.media_tick(), self.ai_follow_tick()]),
-            Message::GitPoll(epoch) if epoch == self.epoch => self.git_refresh(),
+            Message::GitPoll(epoch) if epoch == self.epoch => self.git_poll(),
             // A poll from before a switch or root change: the new Hello starts its own.
             Message::GitPoll(_) => Task::none(),
             Message::BlameAsk(gen) => self.blame_ask(gen),

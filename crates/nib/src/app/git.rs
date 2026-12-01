@@ -102,6 +102,34 @@ impl App {
         Task::batch([self.git_ask(true), self.tree_refresh(), self.diff_wake()])
     }
 
+    /// The poll is due: ask, unless nobody is looking. In the background (another app has
+    /// focus) and with no agent of this window at work, git is left alone and only the timer
+    /// goes on; coming back asks at once ([`Self::on_focused`]).
+    pub(super) fn git_poll(&mut self) -> Task<Message> {
+        if self.polls() {
+            return self.git_refresh();
+        }
+        let epoch = self.epoch;
+        Task::perform(async_sleep(POLL), move |_| Message::GitPoll(epoch))
+    }
+
+    /// Whether the polls (git, the Diff tab) ask now: the window is in front, or an agent of
+    /// its own is at work (its changes show on a second screen), or nobody sits at it (headless:
+    /// `nib ctl` reads it).
+    pub(super) fn polls(&self) -> bool {
+        !self.away || self.headless || self.ai_any_busy()
+    }
+
+    /// The window is in front again: what changed meanwhile (a commit in a terminal, a file
+    /// another program wrote) shows now, not at the next poll. The poll's own timer goes on.
+    pub(super) fn on_focused(&mut self) -> Task<Message> {
+        let was_away = std::mem::replace(&mut self.away, false);
+        if !was_away || !self.live() {
+            return Task::none();
+        }
+        Task::batch([self.git_ask(false), self.tree_refresh(), self.diff_ask_if_shown()])
+    }
+
     /// Show the panel with its commit message box open (the file tree's `m`). Closing the panel
     /// gives the keyboard back to where this was asked from.
     pub(super) fn git_commit_box(&mut self) -> Task<Message> {

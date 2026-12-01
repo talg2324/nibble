@@ -1355,6 +1355,11 @@ impl App {
         self.notify(ClientNotify::AiSend { id, text, attach: Vec::new(), images: Vec::new() });
     }
 
+    /// An agent of this window is at work.
+    pub(super) fn ai_any_busy(&self) -> bool {
+        self.ai.busy || self.ai.chats.iter().any(|c| c.busy)
+    }
+
     /// The agents tab's name in the tab bar: how many are at work.
     pub(super) fn ai_tab_title(&self) -> String {
         match self.ai.chats.iter().filter(|c| c.busy).count() {
@@ -3356,6 +3361,30 @@ mod tests {
     use super::super::tests::app;
     use super::*;
     use nib_proto::{AiOption, AiQuestion, ReqId, ServerMsg, ServerNotify};
+
+    #[test]
+    fn in_the_background_git_is_polled_only_while_an_agent_works() {
+        let asks = |a: &App| a.pending.values().filter(|p| matches!(p, Pending::Git { .. } | Pending::Tree)).count();
+        let mut a = app();
+        a.link = super::super::Link::Live;
+        a.pending.clear();
+        let epoch = a.epoch;
+        let _ = a.update(Message::Blur);
+        let _ = a.update(Message::GitPoll(epoch));
+        assert_eq!(asks(&a), 0, "nobody is looking: git is left alone");
+        let _ = a.update(Message::Focused);
+        assert!(a.pending.values().any(|p| matches!(p, Pending::Git { poll: false })), "back in front: the strip at once");
+        // Focus again without having left: nothing more is asked.
+        let before = asks(&a);
+        let _ = a.update(Message::Focused);
+        assert_eq!(asks(&a), before);
+
+        a.pending.clear();
+        let _ = a.update(Message::Blur);
+        a.ai.busy = true;
+        let _ = a.update(Message::GitPoll(epoch));
+        assert!(a.pending.values().any(|p| matches!(p, Pending::Git { poll: true })), "an agent at work: still polled");
+    }
 
     fn key(a: &mut App, s: &str) {
         let _ = a.update(Message::Key { chord: KeyChord::parse(s).unwrap(), text: None, repeat: false });

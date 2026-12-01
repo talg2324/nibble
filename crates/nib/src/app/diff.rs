@@ -247,6 +247,11 @@ impl App {
         self.diff_wake()
     }
 
+    /// Ask now if the Diff tab is in front (the window came back to the front).
+    pub(super) fn diff_ask_if_shown(&mut self) -> Task<Message> {
+        if self.diff_active() { self.diff_ask() } else { Task::none() }
+    }
+
     /// Ask now, and keep asking: called when the tab is shown and, as a safety net, with every
     /// git poll (a loop that died with a connection starts again).
     pub(super) fn diff_wake(&mut self) -> Task<Message> {
@@ -789,8 +794,9 @@ impl App {
             Msg::Poll(id) if id != self.diff.poll => {}
             Msg::Poll(_) if self.diff_tab().is_none() => self.diff.polling = false,
             Msg::Poll(id) => {
-                // Not in front: nobody is looking, so git is left alone.
-                let ask = if self.diff_active() { self.diff_ask() } else { Task::none() };
+                // Not in front, or the window is in the background: nobody is looking, so git
+                // is left alone.
+                let ask = if self.diff_active() && self.polls() { self.diff_ask() } else { Task::none() };
                 return Task::batch([ask, Task::perform(async_sleep(POLL), move |_| Message::Diff(Msg::Poll(id)))]);
             }
             Msg::Scope(s) => return self.diff_scope(s),
