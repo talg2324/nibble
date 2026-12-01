@@ -94,7 +94,8 @@ function Install-Nib {
         if (-not $want) { throw "$name is not in SHA256SUMS" }
         if ((Get-FileHash -Algorithm SHA256 $file).Hash -ne $want.ToUpper()) { throw "${name}: checksum does not match" }
     }
-    # A folder's contents as one hash: tells whether the user edited a skill we installed.
+    # A folder's contents as one hash: tells whether the user edited a skill an earlier installer
+    # put in the assistants' folders.
     function DirHash($dir) {
         $root = (Resolve-Path $dir).Path
         $lines = Get-ChildItem -Recurse -File $root | Sort-Object FullName | ForEach-Object {
@@ -151,10 +152,12 @@ function Install-Nib {
             if ($ans -notmatch '^(y|yes)$') { say "  ${D}nothing was changed.$R"; return }
         }
         rule
-        Step 'Agent skills' "the ones it installed and you didn't edit" {
+        # Installers before this one copied the skills into ~\.claude\skills and ~\.agents\skills
+        # and recorded each copy (`path hash`) in the state.
+        Step 'Agent skills' "copies earlier installers put in ~\.claude\skills, ~\.agents\skills, unless you edited them" {
             $s = ReadState
             foreach ($p in $s.Keys) {
-                if (-not (Test-Path $p)) { continue }
+                if (-not [System.IO.Path]::IsPathRooted($p) -or -not (Test-Path $p)) { continue }
                 if ((DirHash $p) -eq $s[$p]) { Remove-Item -Recurse -Force $p } else { $Notes.Add("$Y!$R kept your edited $(tilde $p)") }
             }
         }
@@ -207,13 +210,16 @@ function Install-Nib {
     $opt = @{}
     $opt.remotes = if ($Remotes) { $true } elseif ($NoRemotes) { $false } else { (Test-Path (Join-Path $Dir 'daemons')) -or $distros -gt 0 -or $sshHosts -gt 0 }
     $opt.path = -not $NoModifyPath
-    $opt.upstream = if ($Upstream) { $true } elseif ($NoUpstream) { $false } else { (Test-Path $State) -and [bool](Select-String -Path $State -Pattern '[\\/]nib-upstream ' -Quiet) }
+    # As chosen last time (`upstream on|off`); before that line, an installer that copied the skill
+    # into the assistants' folders recorded where it put it.
+    $last = ReadState
+    $opt.upstream = if ($Upstream) { $true } elseif ($NoUpstream) { $false } elseif ($last.ContainsKey('upstream')) { $last['upstream'] -eq 'on' } else { (Test-Path $State) -and [bool](Select-String -Path $State -Pattern '[\\/]nib-upstream ' -Quiet) }
 
     $wslNote = @()
     if ($distros -gt 0) { $wslNote += "$distros WSL distro$(if ($distros -ne 1) { 's' })" }
     if ($sshHosts -gt 0) { $wslNote += "$sshHosts hosts in ~\.ssh\config" }
     $items = @(
-        @{ label = 'nib + nibd'; hint = 'the editor, its daemon, the Start menu entry and agent skills'; key = $null },
+        @{ label = 'nib + nibd'; hint = 'the editor, its daemon, the Start menu entry, and skills for the agents nib runs'; key = $null },
         @{ label = 'WSL and SSH'; hint = "projects in WSL or on Linux servers: the Linux daemon (for WSL nib starts it inside WSL; no SSH involved)$(if ($wslNote) { "  $mid  " + ($wslNote -join ', ') })"; key = 'remotes' },
         @{ label = 'Add to PATH'; hint = $(if ($onPath) { "$(tilde $Dir) is on PATH already; nothing to change" } else { 'your user PATH, so `nib` works in any terminal' }); key = 'path' },
         @{ label = 'nib-upstream'; hint = "agents may draft issues / PRs to $Repo, sent only with your OK"; key = 'upstream' }
@@ -293,7 +299,7 @@ function Install-Nib {
         } else {
             $Notes.Add("${D}provenance not checked: that takes the GitHub CLI, signed in (gh auth login), then run this again$R")
         }
-        Step 'Unpack' (tilde $Dir) {
+        Step 'Unpack' "$(tilde $Dir)$(if ($opt.upstream) { ', with nib-upstream' })" {
             # Unpacked beside the installed one, then swapped in: a failed step leaves it as it was.
             if (Test-Path $new) { Remove-Item -Recurse -Force $new }
             $x = Join-Path $tmp 'x'
@@ -309,7 +315,11 @@ function Install-Nib {
                     Move-Item (Join-Path $x "nibd-$Tag-$t\nibd") (Join-Path $new "daemons\$t\nibd")
                 }
             }
-            if (Test-Path $State) { Copy-Item $State (Join-Path $new 'install-state') }
+            # nib-upstream ships with every release; an install keeps it only when the user chose
+            # it, and the agents nib runs get whatever skills the install has.
+            if (-not $opt.upstream) { Remove-Item -Recurse -Force (Join-Path $new '.skills\nib-upstream') -ErrorAction SilentlyContinue }
+            $kept = @(if (Test-Path $State) { Get-Content $State | Where-Object { $_ -notmatch '^upstream ' } })
+            Set-Content -Path (Join-Path $new 'install-state') -Value ($kept + "upstream $(if ($opt.upstream) { 'on' } else { 'off' })") -Encoding UTF8
             Get-ChildItem -Recurse $new | Unblock-File
         }
         Step 'Swap in' $(if ($have) { "replacing $have" } else { tilde $Dir }) {
@@ -325,37 +335,6 @@ function Install-Nib {
                 SetUserPath ($(if ($p) { $p.TrimEnd(';') + ';' } else { '' }) + $Dir)
                 $env:Path = $env:Path.TrimEnd(';') + ';' + $Dir
             }
-        }
-        Step 'Agent skills' "into ~\.claude\skills, ~\.agents\skills$(if ($opt.upstream) { ', with nib-upstream' })" {
-            # One the user edited is kept, and they're told where the new one is.
-            $src = Join-Path $Dir '.skills'
-            $had = ReadState
-            $now = New-Object System.Collections.Generic.List[string]
-            foreach ($dest in @((Join-Path $HOME '.claude\skills'), (Join-Path $HOME '.agents\skills'))) {
-                New-Item -ItemType Directory -Force $dest | Out-Null
-                foreach ($s in Get-ChildItem -Directory $src) {
-                    $to = Join-Path $dest $s.Name
-                    $new = DirHash $s.FullName
-                    $was = $had[$to]
-                    if ($s.Name -eq 'nib-upstream' -and -not $opt.upstream) {
-                        # unchecked: take back one we put there, unless it was edited
-                        if ($was -and (Test-Path $to) -and (DirHash $to) -eq $was) { Remove-Item -Recurse -Force $to }
-                        continue
-                    }
-                    if (Test-Path $to) {
-                        $cur = DirHash $to
-                        if ($cur -ne $new -and $cur -ne $was) {
-                            $Notes.Add("$Y!$R kept your edited $(tilde $to); the new one is in $(tilde $s.FullName)")
-                            if ($was) { $now.Add("$to $was") }
-                            continue
-                        }
-                        Remove-Item -Recurse -Force $to
-                    }
-                    Copy-Item -Recurse $s.FullName $to
-                    $now.Add("$to $new")
-                }
-            }
-            Set-Content -Path $State -Value $now -Encoding UTF8
         }
         Step 'Start menu' 'nibble' {
             Remove-Item -Force $OldShortcut -ErrorAction SilentlyContinue

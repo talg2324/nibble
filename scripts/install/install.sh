@@ -126,7 +126,8 @@ verify() {  # verify FILE: against SHA256SUMS from the same release
   [ -n "$want" ] || { echo "$(basename "$1") is not in SHA256SUMS"; return 1; }
   [ "$(sha256 "$1")" = "$want" ] || { echo "$(basename "$1"): checksum does not match"; return 1; }
 }
-# A folder's contents as one hash: tells whether the user edited a skill we installed.
+# A folder's contents as one hash: tells whether the user edited a skill an earlier installer put in
+# the assistants' folders.
 dirhash() {
   (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s %s\n' "$f" "$(sha256 "$f")"; done) \
     | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -d' ' -f1
@@ -201,8 +202,12 @@ defaults() {
   fi
   [ $OPT_PATH = -1 ] && OPT_PATH=1
   if [ $OPT_UPSTREAM = -1 ]; then
+    # As chosen last time (`upstream on|off`); before that line, an installer that copied the
+    # skill into the assistants' folders recorded where it put it.
     OPT_UPSTREAM=0
-    [ -f "$STATE_READ" ] && grep -q '/nib-upstream ' "$STATE_READ" && OPT_UPSTREAM=1
+    if [ -f "$STATE_READ" ] && grep -q '^upstream ' "$STATE_READ"; then
+      grep -qx 'upstream on' "$STATE_READ" && OPT_UPSTREAM=1
+    elif [ -f "$STATE_READ" ] && grep -q '/nib-upstream ' "$STATE_READ"; then OPT_UPSTREAM=1; fi
   fi
 }
 
@@ -212,7 +217,7 @@ LABEL=(); HINT=(); VAR=()
 add() { LABEL+=("$1"); HINT+=("$2"); VAR+=("$3"); }
 items() {
   LABEL=(); HINT=(); VAR=()
-  add "nib + nibd"     "the editor, its daemon, the app icon and agent skills" ""
+  add "nib + nibd"     "the editor, its daemon, the app icon, and skills for the agents nib runs" ""
   add "SSH into Linux" "the Linux daemon nib uploads to servers, x86_64 + aarch64$([ "$SSH_HOSTS" -gt 0 ] && echo "  ·  $SSH_HOSTS hosts in ~/.ssh/config")" OPT_REMOTES
   if [ $ON_PATH = 1 ]; then add "Add to PATH" "$(tilde "$BIN") is on PATH already; nothing to write" OPT_PATH
   else add "Add to PATH" "one line in $(tilde "$RC"), so \`nib\` works in any terminal" OPT_PATH; fi
@@ -336,7 +341,12 @@ do_unpack() {
       chmod +x "$HOME_DIR.new/daemons/$t/nibd"
     done
   fi
-  [ -f "$STATE_READ" ] && cp "$STATE_READ" "$HOME_DIR.new/install-state"
+  # nib-upstream ships with every release; an install keeps it only when the user chose it, and
+  # the agents nib runs get whatever skills the install has.
+  [ $OPT_UPSTREAM = 1 ] || rm -rf "$HOME_DIR.new/.skills/nib-upstream"
+  local st="$HOME_DIR.new/install-state"
+  { [ -f "$STATE_READ" ] && grep -v '^upstream ' "$STATE_READ"; echo "upstream $([ $OPT_UPSTREAM = 1 ] && echo on || echo off)"; } > "$TMPD/state" || true
+  mv "$TMPD/state" "$st"
   chmod +x "$HOME_DIR.new/nib" "$HOME_DIR.new/nibd"
   if [ "$OS" = Darwin ]; then xattr -dr com.apple.quarantine "$HOME_DIR.new" 2>/dev/null || true; fi
 }
@@ -394,38 +404,6 @@ do_path() {
   mkdir -p "$(dirname "$RC")"
   if [ "$SH" = fish ]; then printf '\nfish_add_path "%s"  %s\n' "$BIN" "$MARK" >> "$RC"
   else printf '\nexport PATH="%s:$PATH"  %s\n' "$BIN" "$MARK" >> "$RC"; fi
-}
-# Skills go to both places agents look. One the user edited is kept, and they're told where the
-# new one is; the state file holds the hash of what was installed.
-do_skills() {
-  local src="$HOME_DIR/.skills" dest name dir new had cur newstate="$TMPD/state"
-  : > "$newstate"
-  for dest in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
-    mkdir -p "$dest"
-    for dir in "$src"/*/; do
-      [ -d "$dir" ] || continue
-      name=$(basename "$dir")
-      new=$(dirhash "$dir")
-      had=$(awk -v p="$dest/$name" '$1 == p { print $2 }' "$STATE" 2>/dev/null)
-      if [ "$name" = nib-upstream ] && [ $OPT_UPSTREAM = 0 ]; then
-        # unchecked: take back one we put there, unless it was edited
-        if [ -n "$had" ] && [ -d "$dest/$name" ] && [ "$(dirhash "$dest/$name")" = "$had" ]; then rm -rf "${dest:?}/$name"; fi
-        continue
-      fi
-      if [ -d "$dest/$name" ]; then
-        cur=$(dirhash "$dest/$name")
-        if [ "$cur" != "$new" ] && [ "$cur" != "$had" ]; then
-          note "${Y}!${R} kept your edited $(tilde "$dest/$name"); the new one: diff -ru $(tilde "$dest/$name") $(tilde "$src/$name")"
-          echo "$dest/$name $had" >> "$newstate"
-          continue
-        fi
-        rm -rf "${dest:?}/$name"
-      fi
-      cp -R "$src/$name" "$dest/$name"
-      echo "$dest/$name $new" >> "$newstate"
-    done
-  done
-  mv "$newstate" "$STATE"
 }
 # macOS: nibble.app, for Finder, Launchpad and Spotlight. Its script starts the installed binary,
 # which runs its window from a nibble.app of its own, beside it (crates/nib/src/app_bundle.rs).
@@ -491,13 +469,12 @@ install() {
   if unattested; then note "${D}$TAG was released before nib's builds carried provenance: not checked${R}"
   elif can_attest; then step "Provenance" "built by $REPO's release workflow (gh attestation verify)" do_attest
   else note "${D}provenance not checked: that takes the GitHub CLI, signed in (gh auth login), then run this again${R}"; fi
-  step "Unpack"       "into $H" do_unpack
+  step "Unpack"       "into $H$([ $OPT_UPSTREAM = 1 ] && echo ", with nib-upstream")" do_unpack
   step "Swap in"      "$([ -n "$HAVE" ] && echo "replacing $HAVE" || echo "$H")" do_swap
   step "Commands"     "nib, nibd in $(tilde "$BIN")" do_link
   if [ $OPT_PATH = 1 ] && [ $ON_PATH = 0 ]; then
     step "Add to PATH" "one line in $(tilde "$RC")" do_path
   fi
-  step "Agent skills" "into ~/.claude/skills, ~/.agents/skills$([ $OPT_UPSTREAM = 1 ] && echo ", with nib-upstream")" do_skills
   step "App icon"     "$([ "$OS" = Darwin ] && echo "~/Applications/nibble.app" || echo "nibble.desktop")" do_icon
   step "Check"        "nib --version" do_check
   rule
@@ -521,10 +498,13 @@ finish() {
 }
 
 # ── uninstall ───────────────────────────────────────────────────────────────
+# Installers before this one copied the skills into ~/.claude/skills and ~/.agents/skills and
+# recorded each copy (`path hash`) in the state.
 un_skills() {
   [ -f "$STATE_READ" ] || return 0
   local p h
   while read -r p h; do
+    case "$p" in /*) ;; *) continue ;; esac
     [ -d "$p" ] || continue
     if [ "$(dirhash "$p")" = "$h" ]; then rm -rf "$p"; else note "${Y}!${R} kept your edited $(tilde "$p")"; fi
   done < "$STATE_READ"
@@ -568,7 +548,7 @@ uninstall() {
     case "$ans" in y|Y|yes) ;; *) say "  ${D}nothing was changed.${R}"; exit 0 ;; esac
   fi
   rule
-  step "Agent skills" "the ones it installed and you didn't edit" un_skills
+  step "Agent skills" "copies earlier installers put in ~/.claude/skills, ~/.agents/skills, unless you edited them" un_skills
   step "Commands"     "nib, nibd in $(tilde "$BIN")" un_links
   step "PATH line"    "the line marked by the installer" un_path
   step "App icon"     "nibble.app / nibble.desktop" un_icon

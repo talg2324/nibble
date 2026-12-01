@@ -666,7 +666,7 @@ fn prime_once(exe: &Path, model: &str, root: &Path, text: &str, config: &str) ->
     // Priming is for local models only.
     opencode_offline(&mut cmd);
     cmd.env("OPENCODE_CONFIG_CONTENT", config)
-        .args(one_shot_args(AiAgent::OpenCode, Some(model), None, AiMode::Plan, &[], text))
+        .args(one_shot_args(AiAgent::OpenCode, Some(model), None, AiMode::Plan, None, &[], text))
         .env("PWD", root)
         .current_dir(root);
     let out = run_for(cmd, PRIME_TIMEOUT).ok_or("the warm-up message didn't finish")?;
@@ -712,6 +712,9 @@ struct PerTurn {
     tuning: Tuning,
     /// OpenCode: the system prompt, written out (its config takes instruction files).
     prompt_file: Option<PathBuf>,
+    /// Grok / OpenCode that may use tools: nib's plugin (its `skills/` and hooks), as Claude Code
+    /// gets it.
+    plugin: Option<PathBuf>,
     root: PathBuf,
     tx: Sender<ServerMsg>,
     id: AiId,
@@ -1299,7 +1302,7 @@ fn effort_from<'a>(passed: Option<&str>, managed: Option<&Path>, env: Option<&st
 /// Codex has no `--plugin-dir` equivalent. Give it the bundled skills' metadata and paths so it
 /// can read the relevant SKILL.md on demand, without copying skills into the user's home/repo.
 fn codex_skill_catalog(skills: &[AiSkill]) -> String {
-    let listed: Vec<String> = skills.iter().filter(|s| s.name != "nib-upstream").map(|s| {
+    let listed: Vec<String> = skills.iter().map(|s| {
         format!("- {}: {} ({})", s.name, s.description, s.path)
     }).collect();
     if listed.is_empty() {
@@ -1442,6 +1445,7 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
             rollout: Mutex::new(None),
             model: model.clone(),
             prompt_file: (agent == AiAgent::OpenCode).then(|| tuning.prompt.as_deref().and_then(|p| prompt_file(id, p))).flatten(),
+            plugin: (tools && matches!(agent, AiAgent::Grok | AiAgent::OpenCode)).then(skills_plugin).flatten(),
             tuning: tuning.clone(),
             root: root.to_path_buf(),
             tx: tx.clone(),
@@ -1936,21 +1940,11 @@ fn bundled_skills() -> Vec<AiSkill> {
     nib_proto::skills::list(&src, SkillGroup::Nib)
 }
 
-/// nib's skills that `agent` doesn't already load by itself: one the installer put where the
-/// assistant looks (`~/.claude/skills`, `~/.agents/skills`, …) is left out, so it isn't there
-/// twice and the user's edits to it win.
-fn bundled_skills_for(agent: AiAgent) -> Vec<AiSkill> {
-    not_installed(bundled_skills(), home().as_deref(), agent)
-}
-
-fn not_installed(skills: Vec<AiSkill>, home: Option<&Path>, agent: AiAgent) -> Vec<AiSkill> {
-    let installed = |name: &str| home.is_some_and(|h| provider_skill_dirs(agent).iter().any(|d| h.join(d).join(name).join("SKILL.md").is_file()));
-    skills.into_iter().filter(|s| !installed(&s.name)).collect()
-}
-
-/// nib's plugin for one Claude Code session: the skills it doesn't have yet, and the hooks.
+/// nib's plugin for one Claude Code, Grok or OpenCode session: nib's skills and the hooks. nib
+/// installs its skills nowhere an assistant looks by itself, so only the agents nib starts have
+/// them; an install has `nib-upstream` only when the user chose it.
 fn skills_plugin() -> Option<PathBuf> {
-    let skills = bundled_skills_for(AiAgent::Claude);
+    let skills = bundled_skills();
     link_plugin(&crate::places::xdg("XDG_CACHE_HOME", &[".cache"]).join("plugin").join("nib"), &skills)
 }
 
@@ -1976,9 +1970,7 @@ fn write_plugin_hooks(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn link_plugin(dir: &Path, skills: &[AiSkill]) -> Option<PathBuf> {
-    // Not offered unless the user opted in at install.
-    let skills: Vec<&AiSkill> = skills.iter().filter(|s| s.name != "nib-upstream").collect();
-    // Made even with no skills to link (all installed where Claude Code looks): it has the hooks.
+    // Made even with no skills to link: it has the hooks.
     std::fs::create_dir_all(dir.join(".claude-plugin")).ok()?;
     std::fs::write(dir.join(".claude-plugin/plugin.json"), r#"{"name":"nib","description":"Skills for working in the nibble editor","version":"0.1.0"}"#).ok()?;
     write_plugin_hooks(dir).ok()?;
@@ -2007,9 +1999,7 @@ fn link_plugin(dir: &Path, skills: &[AiSkill]) -> Option<PathBuf> {
         }
         Ok(())
     }
-    // Not offered unless the user opted in at install.
-    let skills: Vec<&AiSkill> = skills.iter().filter(|s| s.name != "nib-upstream").collect();
-    // Made even with no skills to link (all installed where Claude Code looks): it has the hooks.
+    // Made even with no skills to link: it has the hooks.
     std::fs::create_dir_all(dir.join(".claude-plugin")).ok()?;
     std::fs::write(dir.join(".claude-plugin/plugin.json"), r#"{"name":"nib","description":"Skills for working in the nibble editor","version":"0.1.0"}"#).ok()?;
     write_plugin_hooks(dir).ok()?;
@@ -2152,13 +2142,39 @@ fn opencode_permissions(mode: AiMode) -> Value {
     serde_json::json!({ "edit": edit, "bash": bash, "webfetch": bash, "task": "deny", "external_directory": "deny" })
 }
 
-/// The arguments for one Grok / OpenCode run. Grok has no model list, so no `model`.
-fn one_shot_args(agent: AiAgent, model: Option<&str>, resume: Option<&str>, _mode: AiMode, images: &[PathBuf], text: &str) -> Vec<String> {
+/// OpenCode's `config` with nib's skills (`skills`) in it, and the folders outside the project
+/// it is let into: its work tree (`trees`) and the skills, whose other files (a form a skill
+/// points to) it reads from there. Anywhere else out there stays denied.
+fn opencode_folders(config: &str, trees: Option<&Path>, skills: Option<&Path>) -> String {
+    let mut c: Value = serde_json::from_str(config).unwrap_or_default();
+    if let Some(s) = skills {
+        c["skills"]["paths"] = serde_json::json!([s]);
+    }
+    let allowed: Vec<String> = trees.into_iter().chain(skills).map(|d| d.to_string_lossy().into_owned()).collect();
+    if !allowed.is_empty() {
+        // The last rule that matches decides (the keys are kept sorted: `*` comes first).
+        let mut rules = serde_json::Map::new();
+        rules.insert("*".to_string(), Value::from("deny"));
+        for d in allowed {
+            rules.insert(format!("{d}/*"), Value::from("allow"));
+            rules.insert(d, Value::from("allow"));
+        }
+        c["permission"]["external_directory"] = Value::Object(rules);
+    }
+    c.to_string()
+}
+
+/// The arguments for one Grok / OpenCode run. Grok has no model list, so no `model`; it takes
+/// nib's `plugin` the way Claude Code does.
+fn one_shot_args(agent: AiAgent, model: Option<&str>, resume: Option<&str>, _mode: AiMode, plugin: Option<&Path>, images: &[PathBuf], text: &str) -> Vec<String> {
     let files = |flag: &str| images.iter().flat_map(|p| [flag.to_string(), p.to_string_lossy().into_owned()]).collect::<Vec<_>>();
     let mut a: Vec<String> = Vec::new();
     match agent {
         AiAgent::Grok => {
             a.extend(["--output-format", "streaming-json", "--tools", "read_file,grep,list_dir"].map(String::from));
+            if let Some(p) = plugin {
+                a.extend(["--plugin-dir".to_string(), p.to_string_lossy().into_owned()]);
+            }
             if let Some(id) = resume {
                 a.extend(["--resume".to_string(), id.to_string()]);
             }
@@ -2433,15 +2449,10 @@ impl PerTurn {
                 c["instructions"] = serde_json::json!([f]);
                 config = c.to_string();
             }
-            // An agent that may work may also work in its own work tree (`nib-work start`),
-            // which is outside the project: the one folder out there it is let into.
-            if let (true, Some(trees)) = (matches!(mode, AiMode::AcceptEdits | AiMode::Auto), work_trees(&self.env)) {
-                let mut c: Value = serde_json::from_str(&config).unwrap_or_default();
-                let trees = trees.to_string_lossy().into_owned();
-                // The last rule that matches decides (the keys are kept sorted: `*` comes first).
-                c["permission"]["external_directory"] = serde_json::json!({ "*": "deny", format!("{trees}/*"): "allow", trees: "allow" });
-                config = c.to_string();
-            }
+            // An agent that may work may also work in its own work tree (`nib-work start`).
+            let trees = work_trees(&self.env).filter(|_| matches!(mode, AiMode::AcceptEdits | AiMode::Auto));
+            let skills = self.plugin.as_ref().map(|p| p.join("skills"));
+            config = opencode_folders(&config, trees.as_deref(), skills.as_deref());
             cmd.env("OPENCODE_CONFIG_CONTENT", config);
             if self.local {
                 opencode_offline(&mut cmd);
@@ -2456,7 +2467,7 @@ impl PerTurn {
             }
             _ => text,
         };
-        let args = one_shot_args(self.agent, self.model.as_deref(), resume.as_deref(), mode, images, text);
+        let args = one_shot_args(self.agent, self.model.as_deref(), resume.as_deref(), mode, self.plugin.as_deref(), images, text);
         if self.agent == AiAgent::OpenCode && purpose == Run::Chat {
             // It tells of a command only once it is over: what the whole run changes in the
             // shared work tree is its (nothing is watched for an agent on its own branch).
@@ -2729,7 +2740,7 @@ impl PerTurn {
                             let config = if acts { codex_sandbox(roots) } else { Value::Null };
                             let mut instructions = me.tuning.prompt.clone().unwrap_or_default();
                             if me.tools {
-                                let catalog = codex_skill_catalog(&bundled_skills_for(AiAgent::Codex));
+                                let catalog = codex_skill_catalog(&bundled_skills());
                                 if !catalog.is_empty() { if !instructions.is_empty() { instructions.push_str("\n\n"); } instructions.push_str(&catalog); }
                             }
                             let resume_id = me.resume.lock().unwrap().clone();
@@ -3525,15 +3536,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_gets_bundled_skills_without_the_opt_in_skill() {
-        let skills = vec![
-            AiSkill { name: "nib-control".into(), description: "Drive nib".into(), path: "/skills/nib-control/SKILL.md".into(), group: SkillGroup::Nib },
-            AiSkill { name: "nib-upstream".into(), description: "Send upstream".into(), path: "/skills/nib-upstream/SKILL.md".into(), group: SkillGroup::Nib },
-        ];
+    fn codex_gets_the_bundled_skills() {
+        let skills = vec![AiSkill { name: "nib-control".into(), description: "Drive nib".into(), path: "/skills/nib-control/SKILL.md".into(), group: SkillGroup::Nib }];
         let catalog = codex_skill_catalog(&skills);
         assert!(catalog.contains("nib-control: Drive nib (/skills/nib-control/SKILL.md)"));
-        assert!(!catalog.contains("nib-upstream"));
-        assert!(codex_skill_catalog(&skills[1..]).is_empty());
+        assert!(codex_skill_catalog(&[]).is_empty());
     }
 
 
@@ -3748,8 +3755,8 @@ mod tests {
         assert_eq!(opencode_permissions(AiMode::Auto)["external_directory"], "deny");
         // Pictures: files for OpenCode, a mention for Grok.
         let img = [PathBuf::from("/t/1.png")];
-        assert_eq!(&one_shot_args(AiAgent::OpenCode, None, None, AiMode::Plan, &img, "hi")[3..], ["--file", "/t/1.png", "--", "hi"]);
-        assert!(one_shot_args(AiAgent::Grok, None, None, AiMode::Plan, &img, "hi").last().unwrap().ends_with("(image: /t/1.png)"));
+        assert_eq!(&one_shot_args(AiAgent::OpenCode, None, None, AiMode::Plan, None, &img, "hi")[3..], ["--file", "/t/1.png", "--", "hi"]);
+        assert!(one_shot_args(AiAgent::Grok, None, None, AiMode::Plan, None, &img, "hi").last().unwrap().ends_with("(image: /t/1.png)"));
     }
 
     #[test]
@@ -3759,7 +3766,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn nibs_skills_become_a_plugin_without_the_opt_in_one() {
+    fn nibs_skills_become_a_plugin() {
         let dir = std::env::temp_dir().join(format!("nibd-plugin-{}", std::process::id()));
         let src = dir.join("src");
         for name in ["nib-control", "nib-upstream"] {
@@ -3769,8 +3776,9 @@ mod tests {
         let skills = nib_proto::skills::list(&src, SkillGroup::Nib);
         let plugin = link_plugin(&dir.join("plugin"), &skills).unwrap();
         assert!(plugin.join(".claude-plugin/plugin.json").is_file());
+        // All of them: an install has `nib-upstream` only when the user chose it.
         assert!(plugin.join("skills/nib-control/SKILL.md").is_file());
-        assert!(!plugin.join("skills/nib-upstream").exists());
+        assert!(plugin.join("skills/nib-upstream/SKILL.md").is_file());
         // No skills to link: still a plugin, for its hooks.
         let none = link_plugin(&dir.join("none"), &[]).unwrap();
         assert!(none.join("hooks/hooks.json").is_file());
@@ -3779,18 +3787,32 @@ mod tests {
     }
 
     #[test]
-    fn installed_skills_are_not_passed_again() {
-        let home = std::env::temp_dir().join(format!("nibd-installed-{}", std::process::id()));
-        std::fs::create_dir_all(home.join(".claude/skills/nib-work")).unwrap();
-        std::fs::write(home.join(".claude/skills/nib-work/SKILL.md"), "edited").unwrap();
-        let skill = |name: &str| AiSkill { name: name.into(), description: "d".into(), path: format!("/s/{name}/SKILL.md"), group: SkillGroup::Nib };
-        let names = |v: Vec<AiSkill>| v.into_iter().map(|s| s.name).collect::<Vec<_>>();
-        let all = || vec![skill("nib-work"), skill("nib-control")];
-        assert_eq!(names(not_installed(all(), Some(&home), AiAgent::Claude)), ["nib-control"]);
-        // Codex looks in ~/.agents/skills, where there is none.
-        assert_eq!(names(not_installed(all(), Some(&home), AiAgent::Codex)), ["nib-work", "nib-control"]);
-        assert_eq!(names(not_installed(all(), None, AiAgent::Claude)), ["nib-work", "nib-control"]);
-        let _ = std::fs::remove_dir_all(&home);
+    fn opencode_gets_nibs_skills_and_may_read_only_them_outside() {
+        let base = opencode_config(opencode_permissions(AiMode::Plan), "", &ollama::GpuSel::All);
+        // No tools: nothing added, outside stays denied.
+        let plain: Value = serde_json::from_str(&opencode_folders(&base, None, None)).unwrap();
+        assert!(plain.get("skills").is_none());
+        assert_eq!(plain["permission"]["external_directory"], "deny");
+        // Plan with tools: the skills, and their folder only.
+        let plan: Value = serde_json::from_str(&opencode_folders(&base, None, Some(Path::new("/c/plugin/nib/skills")))).unwrap();
+        assert_eq!(plan["skills"]["paths"], serde_json::json!(["/c/plugin/nib/skills"]));
+        assert_eq!(plan["permission"]["external_directory"], serde_json::json!({ "*": "deny", "/c/plugin/nib/skills": "allow", "/c/plugin/nib/skills/*": "allow" }));
+        assert_eq!(plan["permission"]["edit"], "deny", "reading the skills doesn't let it write");
+        // Working: its work tree too.
+        let auto: Value = serde_json::from_str(&opencode_folders(&base, Some(Path::new("/n/worktrees")), Some(Path::new("/c/skills")))).unwrap();
+        let rules = auto["permission"]["external_directory"].as_object().unwrap();
+        assert_eq!(rules.keys().next().map(String::as_str), Some("*"), "the catch-all comes first, so the allows win");
+        assert_eq!(rules.len(), 5);
+        assert_eq!(rules["/n/worktrees/*"], "allow");
+    }
+
+    #[test]
+    fn grok_gets_nibs_plugin() {
+        let a = one_shot_args(AiAgent::Grok, None, None, AiMode::Auto, Some(Path::new("/c/plugin/nib")), &[], "hi");
+        let at = a.iter().position(|x| x == "--plugin-dir").unwrap();
+        assert_eq!(a[at + 1], "/c/plugin/nib");
+        assert_eq!(a[a.len() - 2..], ["-p", "hi"]);
+        assert!(!one_shot_args(AiAgent::Grok, None, None, AiMode::Auto, None, &[], "hi").contains(&"--plugin-dir".to_string()));
     }
 
     #[test]
@@ -3993,7 +4015,7 @@ else:
         let p = Arc::new(PerTurn {
             agent: AiAgent::Codex, env: vec![("NIB_SCRATCH", dir.as_os_str().to_os_string())], watch,
             mail: Mutex::new(Vec::new()), tools: true, mode: Mutex::new(AiMode::Auto), exe: fake,
-            model: None, tuning: Tuning { effort: None, prompt: None }, prompt_file: None,
+            model: None, tuning: Tuning { effort: None, prompt: None }, prompt_file: None, plugin: None,
             root: dir.clone(), tx, id: 1, resume: Mutex::new(None), child: Mutex::new(None),
             codex_input: Mutex::new(None), codex_questions: Mutex::new(HashMap::new()),
             local: false, cost: Mutex::new(0.0), rollout: Mutex::new(None), carry: Mutex::new(None),
@@ -4125,15 +4147,15 @@ else:
 
     #[test]
     fn follow_up_messages_resume_the_session() {
-        let grok = one_shot_args(AiAgent::Grok, None, Some("s1"), AiMode::Plan, &[], "-x");
+        let grok = one_shot_args(AiAgent::Grok, None, Some("s1"), AiMode::Plan, None, &[], "-x");
         assert_eq!(&grok[4..], ["--resume", "s1", "-p", " -x"]);
-        assert_eq!(one_shot_args(AiAgent::OpenCode, None, None, AiMode::Plan, &[], "hi"), ["run", "--format", "json", "--", "hi"]);
-        assert_eq!(&one_shot_args(AiAgent::OpenCode, None, Some("ses_1"), AiMode::Plan, &[], "-x")[3..], ["--session", "ses_1", "--", "-x"]);
+        assert_eq!(one_shot_args(AiAgent::OpenCode, None, None, AiMode::Plan, None, &[], "hi"), ["run", "--format", "json", "--", "hi"]);
+        assert_eq!(&one_shot_args(AiAgent::OpenCode, None, Some("ses_1"), AiMode::Plan, None, &[], "-x")[3..], ["--session", "ses_1", "--", "-x"]);
     }
 
     #[test]
     fn the_chosen_model_goes_on_every_run() {
-        let oc = one_shot_args(AiAgent::OpenCode, Some("ollama/qwen3:8b"), None, AiMode::Plan, &[], "hi");
+        let oc = one_shot_args(AiAgent::OpenCode, Some("ollama/qwen3:8b"), None, AiMode::Plan, None, &[], "hi");
         assert_eq!(&oc[3..], ["--model", "ollama/qwen3:8b", "--", "hi"]);
     }
 

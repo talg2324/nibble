@@ -37,8 +37,6 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
 const MAX_PATHS: usize = 8;
 /// Most rows the menu shows at once; it scrolls with the choice.
 const MAX_ROWS: usize = 10;
-/// nib's skills that are opt-in: offered only once installed where an assistant looks.
-const OPT_IN: &[&str] = &["nib-upstream"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Suggest {
@@ -81,8 +79,8 @@ fn resolve(name: &str, skills: &[AiSkill]) -> Option<Suggest> {
 pub(super) fn local_skills() -> Vec<AiSkill> {
     let nib = crate::app_bundle::exe().ok().and_then(|exe| exe.ancestors().skip(1).map(|d| d.join(".skills")).find(|d| d.is_dir()));
     let user = nib_editor::config::Config::path().and_then(|p| Some(p.parent()?.join("skills")));
+    // An install has `nib-upstream` only when the user chose it.
     let mut out: Vec<AiSkill> = nib.map(|d| nib_proto::skills::list(&d, SkillGroup::Nib)).unwrap_or_default();
-    out.retain(|s| !OPT_IN.contains(&s.name.as_str()));
     out.extend(user.map(|d| nib_proto::skills::list(&d, SkillGroup::User)).unwrap_or_default());
     out
 }

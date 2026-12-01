@@ -74,7 +74,7 @@ The installer shows what it found (your machine, the coding agents you have) and
 
 - `nib` and `nibd`: in `~/.local/lib/nib` with commands in `~/.local/bin` (macOS, Linux), or in `%LOCALAPPDATA%\Programs\nib` (Windows); optionally added to your `PATH`;
 - an app icon: `~/Applications/nibble.app` on macOS, a `.desktop` entry on Linux, a Start menu shortcut on Windows;
-- nibble's [agent skills](#skills), in `~/.claude/skills` and `~/.agents/skills`;
+- nibble's [agent skills](#skills), beside `nib`, for the agents nibble runs (nothing goes in `~/.claude/skills` or `~/.agents/skills`, so agents you run outside nibble don't see them);
 - if you choose it, the Linux daemons nibble uploads to [SSH remotes](#nib-nibd-and-friends) (and, from Windows, into WSL); on by default when `~/.ssh/config` has hosts or Windows has WSL distros.
 
 Run the same line again to update in place; your settings stay. Options go after `bash -s --` (`--yes`, `--remotes`, `--prefix DIR`, `--version TAG`, `--uninstall`; `--help` lists them all); on Windows they are `-Yes`, `-Remotes`, `-Version TAG`, `-Uninstall`, … (see the top of `install.ps1`). The installers take the latest release, never a release candidate; `--version v0.5-rc.1` (or `NIB_VERSION=v0.5-rc.1`) installs one by name. The Linux build runs on glibc 2.35 or later (distros from 2022 on).
@@ -218,11 +218,11 @@ nibble ships its own [agent skills](.skills) as plain, editable `SKILL.md` files
 | [`nib-app`](.skills/nib-app/SKILL.md) | register the project's apps for you, and start, restart and read them through nibble instead of launching its own |
 | [`nib-web`](.skills/nib-web/SKILL.md) | look at and operate a page of the project's app in the web tab instead of asking for a browser |
 | [`nib-ai`](.skills/nib-ai/SKILL.md) | run local models and sub-agents with `nib ai` instead of hand-written glue |
-| [`nib-upstream`](.skills/nib-upstream/SKILL.md) | turn a nibble bug into a draft PR or an issue you approve (opt-in) |
+| [`nib-upstream`](.skills/nib-upstream/SKILL.md) | turn a nibble bug into a draft PR or an issue you approve (opt-in: `--upstream`) |
 
-Agents started from the agents tab get the skills automatically (`nib-upstream` excepted). Claude Code gets a session plugin; Codex gets the skill names, descriptions, and file paths so it can read each one when needed. For agents you run elsewhere, copy or link the folders into the skills folder your agent reads (`~/.claude/skills` or `~/.agents/skills`).
+Only the agents nibble starts get the skills, each through its own skills mechanism: Claude Code and Grok load a session plugin (`--plugin-dir`), OpenCode a skills path in its config (and may read that one folder outside your project), and Codex gets the skill names, descriptions and file paths so it can read each one when needed. Nothing is installed where an assistant looks by itself, so a Claude Code or Codex you run outside nibble never sees them. Earlier installers copied them into `~/.claude/skills` and `~/.agents/skills`; delete the `nib-*` folders there to take them out of those agents.
 
-`nib-upstream` is off unless you install it yourself. It sends nothing on its own: the only thing it ever produces is an issue or PR to this repo, from your account, which you read and approve word for word. No telemetry, logs or IDs go anywhere.
+`nib-upstream` is off unless you check it in the installer (`--upstream`, `-Upstream` on Windows); the install keeps it only then, and the installer remembers the choice. It sends nothing on its own: the only thing it ever produces is an issue or PR to this repo, from your account, which you read and approve word for word. No telemetry, logs or IDs go anywhere.
 
 ## Scripting nibble with `nib ctl`
 
