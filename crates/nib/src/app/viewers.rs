@@ -813,6 +813,18 @@ impl App {
 
     /// `open_path`, then put the cursor at `goto`.
     pub(super) fn open_path_at(&mut self, path: String, new_tab: bool, goto: Option<nib_proto::Pos>) -> Task<Message> {
+        self.open_path_with(path, new_tab, goto, false)
+    }
+
+    /// Show `path` in passing for the file tree's cursor: in the one slot for files opened in
+    /// passing (so browsing never piles up tabs), with the keyboard left in the tree.
+    pub(super) fn peek_path(&mut self, path: String) -> Task<Message> {
+        let out = self.open_path_with(path, false, None, true);
+        self.focus = Focus::Tree;
+        out
+    }
+
+    fn open_path_with(&mut self, path: String, new_tab: bool, goto: Option<nib_proto::Pos>, peek: bool) -> Task<Message> {
         if let Some(i) = self.tabs.iter().position(|t| t.doc.path.as_deref() == Some(Path::new(&path))) {
             self.active = i;
             // Asked for in a tab of its own: it is one now.
@@ -830,7 +842,7 @@ impl App {
             self.put_media(PathBuf::from(abs), Media::Unsupported("Video"), new_tab);
             return Task::none();
         }
-        self.request(Request::ReadFile { path: path.clone() }, Pending::Open { path, new_tab, goto })
+        self.request(Request::ReadFile { path: path.clone() }, Pending::Open { path, new_tab, goto, peek })
     }
 
     /// A tab that shows `media` for `path` (its document is an empty read-only placeholder).

@@ -144,7 +144,9 @@ pub enum Message {
 enum Pending {
     Hello { open: Option<String> },
     /// `goto`: put the cursor there once it's open (a jump to a definition / reference).
-    Open { path: String, new_tab: bool, goto: Option<Pos> },
+    /// `peek`: the file tree's cursor moved onto it; shown in passing, the keyboard stays in the
+    /// tree, and dropped if the tree has moved on by the time it arrives.
+    Open { path: String, new_tab: bool, goto: Option<Pos>, peek: bool },
     /// The file tree's snapshot.
     Tree,
     /// The file tree staged or unstaged something.
@@ -1155,6 +1157,18 @@ impl App {
             crate::timing::report("rpc", &name, t0.elapsed(), nib_proto::timing::SLOW_RPC);
         }
         let Some(p) = self.pending.remove(&id) else { return Task::none() };
+        if let Pending::Open { peek: true, path, .. } = &p {
+            if !self.tree_peek_current(path) {
+                return Task::none();
+            }
+            let out = self.on_pending(p, result);
+            self.focus = Focus::Tree;
+            return out;
+        }
+        self.on_pending(p, result)
+    }
+
+    fn on_pending(&mut self, p: Pending, result: Result<Response, nib_proto::RpcError>) -> Task<Message> {
         match (p, result) {
             (Pending::Hello { open }, Ok(Response::Hello { root, scratch, nibdir, lsp_extensions, daemon_version, .. })) => {
                 // Same protocol, another build (a nibd on $PATH, a profile's own nibd): it works,

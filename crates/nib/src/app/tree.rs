@@ -24,6 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 const WIDTH: f32 = 320.0;
+/// How long the cursor stays on a file before the tree shows it.
+const PEEK_SETTLE: std::time::Duration = std::time::Duration::from_millis(70);
 /// Height of one row.
 const ROW: f32 = 22.0;
 const INDENT: f32 = 12.0;
@@ -154,6 +156,8 @@ pub enum Msg {
     /// A click on empty space.
     Focus,
     Pasted(Option<String>),
+    /// The cursor stopped on this file for a moment: show it (if it is still there).
+    Peek(String),
 }
 
 #[derive(Default)]
@@ -207,6 +211,8 @@ pub struct Tree {
     dirs: [String; 2],
     /// The other places' trees, kept (folds, cursor) while this one is shown.
     parked: Vec<Tree>,
+    /// The file the cursor last stopped on, shown in passing (absolute path).
+    peek: Option<String>,
 }
 
 fn parent_of(path: &str) -> &str {
@@ -1063,6 +1069,21 @@ impl App {
         }
         let page = self.tree_visible_rows() as isize - 1;
         let lens = |c: char| LENSES.iter().find(|l| l.1 == c).map(|l| l.0);
+        let moves = matches!(chord.key, Key::Down | Key::Up | Key::Char('j' | 'k') | Key::PageDown | Key::PageUp | Key::Home | Key::End);
+        if moves && !chord.shift {
+            let before = self.tree.cur;
+            self.tree.step(match chord.key {
+                Key::Down | Key::Char('j') => 1,
+                Key::Up | Key::Char('k') => -1,
+                Key::PageDown => page,
+                Key::PageUp => -page,
+                Key::Home => isize::MIN / 2,
+                _ => isize::MAX / 2,
+            }, false);
+            self.tree_follow();
+            let peek = if self.tree.cur != before { self.tree_peek_later() } else { Task::none() };
+            return Task::batch([peek, self.tree_fetch_unfolded()]);
+        }
         match chord.key {
             Key::Char(c) if !chord.shift && lens(c).is_some() => return self.tree_lens(lens(c).unwrap()),
             Key::Down | Key::Char('j') => self.tree.step(1, chord.shift),
@@ -1104,6 +1125,22 @@ impl App {
         self.tree_fetch_unfolded()
     }
 
+    /// The cursor moved: show the file it is on once it stays there for `PEEK_SETTLE` (holding
+    /// a key down through a folder reads only the file it stops on). A folder shows nothing new.
+    fn tree_peek_later(&mut self) -> Task<Message> {
+        let file = self.tree.cursor_entry().filter(|e| !e.dir && !e.gone).map(|e| e.path.clone());
+        self.tree.peek = file.map(|p| self.tree_abs(&p));
+        match self.tree.peek.clone() {
+            Some(abs) => Task::perform(super::async_sleep(PEEK_SETTLE), move |_| Message::Tree(Msg::Peek(abs.clone()))),
+            None => Task::none(),
+        }
+    }
+
+    /// `path` is still the file the tree's cursor is on, and the keyboard is still in the tree.
+    pub(super) fn tree_peek_current(&self, path: &str) -> bool {
+        self.focus == Focus::Tree && self.tree.peek.as_deref() == Some(path)
+    }
+
     /// Switch lens. Upstream shows what the last fetch knew (fetching is the Git panel's).
     fn tree_lens(&mut self, lens: Lens) -> Task<Message> {
         self.tree.set_lens(lens);
@@ -1117,6 +1154,9 @@ impl App {
 
     pub(super) fn on_tree_msg(&mut self, m: Msg) -> Task<Message> {
         match m {
+            Msg::Peek(path) => {
+                return if self.tree_peek_current(&path) { self.peek_path(path) } else { Task::none() };
+            }
             Msg::Pasted(s) => {
                 if let (Some(s), Some(input)) = (s, &mut self.tree.input) {
                     input.text_mut().insert(s.trim().split(['\n', '\r']).next().unwrap_or(""));
@@ -1196,7 +1236,7 @@ impl App {
             Msg::Do(act) => return self.tree_act(act),
             Msg::Confirm(true) => return self.tree_delete(),
             Msg::Confirm(false) => self.tree.ask = None,
-            Msg::Focus | Msg::Scroll(_) | Msg::Pasted(_) => {}
+            Msg::Focus | Msg::Scroll(_) | Msg::Pasted(_) | Msg::Peek(_) => {}
         }
         self.tree_follow();
         self.tree_fetch_unfolded()
@@ -1634,6 +1674,68 @@ mod tests {
     /// The outstanding request of a kind.
     fn sent(a: &App, want: impl Fn(&Pending) -> bool) -> ReqId {
         *a.pending.iter().find(|(_, p)| want(p)).expect("no such request").0
+    }
+
+    #[test]
+    fn moving_onto_a_file_shows_it_in_one_tab_and_keeps_the_keyboard() {
+        let mut a = app();
+        let file = |a: &mut App, p: &str| {
+            let id = sent(a, |q| matches!(q, Pending::Open { path, peek: true, .. } if path == p));
+            let result = Ok(Response::File { path: p.into(), data: b"x".to_vec(), mtime_ns: 1 });
+            let _ = a.on_server(ServerMsg::Response { id, result });
+        };
+        let peeks = |a: &App| a.pending.values().filter(|p| matches!(p, Pending::Open { peek: true, .. })).count();
+        // On a folder: nothing. Onto a file: it shows once the cursor settles there.
+        assert_eq!(cursor(&a), "docs");
+        key(&mut a, "end");
+        assert_eq!((cursor(&a), a.tree.peek.as_deref()), ("README.md".into(), Some("/tmp/README.md")));
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/README.md".into())));
+        file(&mut a, "/tmp/README.md");
+        assert_eq!((a.tabs.len(), a.focus), (1, Focus::Tree));
+        assert!(a.tabs[0].is_transient());
+
+        // Moving on before it settles: the old file is not read, and an old answer is dropped.
+        key(&mut a, "l");
+        a.tree.go_to("src");
+        key(&mut a, "right");
+        key(&mut a, "j");
+        key(&mut a, "j");
+        assert_eq!(cursor(&a), "src/lib.rs");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/app".into())));
+        assert_eq!(peeks(&a), 0, "a settle for where the cursor no longer is reads nothing");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/lib.rs".into())));
+        key(&mut a, "j");
+        file(&mut a, "/tmp/src/lib.rs");
+        assert_eq!(a.tabs[0].doc.path.as_deref(), Some(std::path::Path::new("/tmp/README.md")), "stale: dropped");
+
+        // Browsing several files: still one tab, the one opened in passing.
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/main.rs".into())));
+        file(&mut a, "/tmp/src/main.rs");
+        assert_eq!((a.tabs.len(), a.focus), (1, Focus::Tree));
+        assert_eq!(a.tabs[0].doc.path.as_deref(), Some(std::path::Path::new("/tmp/src/main.rs")));
+
+        // Edited: kept; the next file gets a tab of its own, and replaces that one after.
+        a.tabs[0].doc.type_char('y');
+        key(&mut a, "k");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/lib.rs".into())));
+        file(&mut a, "/tmp/src/lib.rs");
+        assert_eq!((a.tabs.len(), a.active), (2, 1));
+        // Back onto a file already open: switches to it, reads nothing.
+        key(&mut a, "j");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/main.rs".into())));
+        assert_eq!((peeks(&a), a.active, a.focus), (0, 0, Focus::Tree));
+
+        // Shift-selecting does not open anything; leaving the tree drops what is on its way.
+        key(&mut a, "shift+k");
+        assert_eq!(a.tree.peek.as_deref(), Some("/tmp/src/main.rs"));
+        key(&mut a, "esc");
+        a.tree.go_to("src/app");
+        key(&mut a, "right");
+        key(&mut a, "j");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/app/git.rs".into())));
+        a.focus = Focus::Main;
+        file(&mut a, "/tmp/src/app/git.rs");
+        assert_eq!((a.tabs.len(), a.active), (2, 0));
     }
 
     #[test]

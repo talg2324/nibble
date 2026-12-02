@@ -373,7 +373,7 @@ mod tests {
         let pending = |a: &App, f: &dyn Fn(&Pending) -> bool| a.pending.iter().filter(|(_, p)| f(p)).map(|(id, _)| *id).max();
 
         // Opening: the tab gets an output, and the PDF already built is asked for (not shown).
-        a.pending.insert(1, Pending::Open { path: "/d/paper.typ".into(), new_tab: true, goto: None });
+        a.pending.insert(1, Pending::Open { path: "/d/paper.typ".into(), new_tab: true, goto: None, peek: false });
         answer(&mut a, 1, Response::File { path: "/d/paper.typ".into(), data: b"= Hi\n#foo\n".to_vec(), mtime_ns: 1 });
         let tab = a.tab().unwrap().id;
         assert_eq!(a.tab().unwrap().out.as_ref().unwrap().pdf, "/d/paper.pdf");
