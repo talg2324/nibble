@@ -1322,7 +1322,7 @@ impl App {
         // The plan beside the work, like a pull request's description.
         let plan_pane = || -> Option<Element<'_, Message>> {
             let p = ui.plan.as_ref().filter(|_| !ui.plan_hidden)?;
-            let look = plan::Look::of(th, self.face.font, self.face.size.min(14.0), self.ai.zoom_delay());
+            let look = plan::Look::of(th, self.face.font, self.face.size, self.ai.zoom_delay());
             // An agent's plan is commented on like its changes; the comments are the review's.
             let live = agent_of(ui.scope).is_some();
             let pane = column![

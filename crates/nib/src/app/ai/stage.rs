@@ -1258,7 +1258,7 @@ impl App {
     /// The selected agent's terminal: every command it ran and what came back. Read-only.
     fn ai_terminal(&self) -> Element<'_, Message> {
         let th = &self.theme;
-        let (dim, mono, size) = (th.dim, self.face.font, self.face.size.min(13.0));
+        let (dim, mono, size) = (th.dim, self.face.font, self.face.size - 1.0);
         let mut col = column![].spacing(2).padding(Padding { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 });
         // Its scrollback: the last commands, the earlier ones counted.
         const KEEP: usize = 100;
@@ -1835,7 +1835,7 @@ impl App {
 
     /// How plans and the comments on them are drawn here.
     fn ai_plan_look(&self) -> plan::Look {
-        plan::Look::of(&self.theme, self.face.font, self.face.size.min(14.0), self.ai.image_zoom_delay)
+        plan::Look::of(&self.theme, self.face.font, self.face.size, self.ai.image_zoom_delay)
     }
 
     /// A plan the shown agent handed over. The one it is waiting on (`ok` is `None` and it is
@@ -1939,7 +1939,7 @@ impl App {
         style.inline_code_color = th.scope("string");
         style.inline_code_font = self.face.font;
         style.code_block_font = self.face.font;
-        let size = self.face.size.min(14.0);
+        let size = self.face.size;
         let settings = markdown::Settings::with_text_size(size, style);
 
         let mut feed = column![].spacing(10).padding(Padding { left: 14.0, right: 16.0, top: 10.0, bottom: 10.0 });
@@ -2227,7 +2227,7 @@ impl App {
         let th = &self.theme;
         let (accent, dim, fg) = (th.accent, th.dim, th.foreground);
         let focused = self.focus == Focus::Ai && ai.panic.is_none();
-        let size = self.face.size.min(14.0);
+        let size = self.face.size;
         let name = self.ai_name();
         // What a message does depends on what the agent is doing.
         let steers = ai.busy && ai.agent == Some(AiAgent::Claude);

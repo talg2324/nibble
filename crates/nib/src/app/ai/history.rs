@@ -402,7 +402,7 @@ impl App {
         let th = &self.theme;
         let (fg, dim, accent, cur_bg, divider, mono) = (th.foreground, th.dim, th.accent, th.current_line, th.divider, self.face.font);
         let none = text::Wrapping::None;
-        let size = self.face.size.min(14.0);
+        let size = self.face.size;
 
         // The search field always has the keys.
         let caret: Span<'_, (), Font> = span("▏").color(accent);
