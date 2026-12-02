@@ -175,7 +175,7 @@ fn serve_with<W: io::Write + Send + 'static>(
     });
 
     let mut state =
-        State { root: None, places: None, ptys: Default::default(), serve: None, web: None, lsp: None, ai: Default::default(), watch: watch::Watcher::new(tx.clone()), tx: tx.clone(), history: worker(), compiles: Default::default() };
+        State { root: None, places: None, mailbox: None, ptys: Default::default(), serve: None, web: None, lsp: None, ai: Default::default(), watch: watch::Watcher::new(tx.clone()), tx: tx.clone(), history: worker(), compiles: Default::default() };
     while let Some(msg) = next()? {
         let t0 = Instant::now();
         // Requests are timed by the writer; a notification is done when this loop turns.
@@ -299,6 +299,10 @@ struct State {
     root: Option<PathBuf>,
     /// Scratch and NIBDIR, made by Hello (None if they couldn't be).
     places: Option<places::Places>,
+    /// The agents' mailbox folder: one for the daemon's whole life, set by the first Hello. A
+    /// later Hello (another project folder, `change_root`) makes another scratch folder, but the
+    /// agents already at work keep this one, and the apps and the web tab must hear them.
+    mailbox: Option<PathBuf>,
     /// Shared with the project's servers, which open their own.
     ptys: Arc<Mutex<pty::Ptys>>,
     /// The project's servers; created by Hello (they need the root and NIBDIR).
@@ -362,8 +366,9 @@ impl State {
             let (ai, tx) = (self.ai.clone(), self.tx.clone());
             let (scratch, nibdir) = (self.places.as_ref().map(|p| p.scratch.clone()), self.places.as_ref().map(|p| p.nibdir.clone()));
             let private = self.places.as_ref().and_then(|p| p.private.clone());
+            let mailbox = self.mailbox.clone().ok_or_else(no_hello)?;
             return self.later(id, move || {
-                ai::open(&ai, replace, agent, model, ai::Tuning { effort, prompt, reviews }, tools, mode, resume.as_deref(), &root, ai::Dirs { scratch: scratch.as_deref(), nibdir: nibdir.as_deref(), private: private.as_deref() }, tx).map(|id| Response::AiOpened { id })
+                ai::open(&ai, replace, agent, model, ai::Tuning { effort, prompt, reviews }, tools, mode, resume.as_deref(), &root, ai::Dirs { scratch: scratch.as_deref(), nibdir: nibdir.as_deref(), private: private.as_deref(), mailbox: &mailbox }, tx).map(|id| Response::AiOpened { id })
             });
         }
         if let Request::AiWarm { model, warm, gpu } = req {
@@ -461,7 +466,7 @@ impl State {
                         Err(e) => return Err(RpcError::new(ErrorKind::BadRequest, e)),
                     },
                     Request::WorkLand { id, message, keep } => {
-                        let (ok, output) = ai::land(&ai, id, &root, &message, keep);
+                        let (ok, output) = ai::land(&ai, id, &message, keep);
                         Response::GitRan { ok, output }
                     }
                     Request::GitRun { op } => {
@@ -530,8 +535,9 @@ impl State {
                 self.lsp = Some(lsp);
                 let (nibdir, scratch) = (self.places.as_ref().map(|p| p.nibdir.as_path()), self.places.as_ref().map(|p| p.scratch.as_path()));
                 let approvals = self.places.as_ref().and_then(|p| p.private.as_ref()).map(|d| d.join("approvals.json"));
-                self.serve = Some(serve::new(&root, nibdir, approvals, scratch, &mail::path(scratch), self.ptys.clone(), self.tx.clone()));
-                self.web = Some(web::new(&mail::path(scratch), self.tx.clone()));
+                let mailbox = self.mailbox.get_or_insert_with(|| mail::path(scratch)).clone();
+                self.serve = Some(serve::new(&root, nibdir, approvals, scratch, &mailbox, self.ptys.clone(), self.tx.clone()));
+                self.web = Some(web::new(&mailbox, self.tx.clone()));
                 self.root = Some(root);
                 Ok(resp)
             }

@@ -588,3 +588,35 @@ fn the_guard_turns_off_the_folders_filters_not_git_lfs() {
     assert_eq!(git::details(&dir, 5), (vec![], vec![]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The window moved to another folder on the same daemon (`change_root`: a second Hello). The
+/// agents already at work keep their mailbox, so the apps and the web tab must go on reading
+/// that one, not the new folder's scratch.
+#[test]
+fn a_second_hello_keeps_the_mailbox() {
+    let base = std::env::temp_dir().join(format!("nibd-rehello-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (a, b) = (base.join("alpha"), base.join("beta"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut state =
+        State { root: None, places: None, mailbox: None, ptys: Default::default(), serve: None, web: None, lsp: None, ai: Default::default(), watch: watch::Watcher::new(tx.clone()), tx, history: worker(), compiles: Default::default() };
+    let scratch = |r: Option<Result<Response, nib_proto::RpcError>>| match r {
+        Some(Ok(Response::Hello { scratch, .. })) => std::path::PathBuf::from(scratch),
+        r => panic!("{r:?}"),
+    };
+    let first = scratch(state.handle(0, hello(&a)));
+    let mailbox = state.mailbox.clone().unwrap();
+    assert_eq!(mailbox, mail::path(Some(&first)));
+    let second = scratch(state.handle(1, hello(&b)));
+    assert_ne!(first, second, "each project folder has a scratch folder of its own");
+    assert_eq!(state.mailbox.as_ref(), Some(&mailbox), "the mailbox stays the daemon's first");
+    assert_eq!(state.root.as_deref(), Some(nib_proto::path::canonical(&b).unwrap().as_path()));
+    drop(state);
+    for s in [first, second] {
+        let _ = std::fs::remove_dir_all(s.with_extension("nibdir"));
+        let _ = std::fs::remove_dir_all(&s);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

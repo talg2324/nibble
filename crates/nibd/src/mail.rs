@@ -109,9 +109,9 @@ pub fn path(scratch: Option<&Path>) -> PathBuf {
     }
 }
 
-/// The session's mailbox folder, made if needed.
-pub fn dir(scratch: Option<&Path>) -> Option<PathBuf> {
-    let dir = path(scratch);
+/// The daemon's mailbox folder (`path`), made if needed.
+pub fn dir(mailbox: &Path) -> Option<PathBuf> {
+    let dir = mailbox.to_path_buf();
     for sub in ["outbox", "inbox", "agents"] {
         fs::create_dir_all(dir.join(sub)).ok()?;
     }
@@ -557,7 +557,7 @@ mod tests {
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nibd-mail-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
-        dir(Some(&d)).unwrap()
+        dir(&path(Some(&d))).unwrap()
     }
     #[test]
     fn a_sub_agent_report_goes_to_nib_and_is_not_a_finished_job() {

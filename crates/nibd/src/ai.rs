@@ -779,8 +779,6 @@ pub struct Sessions {
     wpf_off: bool,
     /// Sessions already told they changed the shared project folder with worktree-per-feature on.
     wpf_told: std::collections::HashSet<AiId>,
-    /// The project the sessions work in: where every letter is kept (`history::letter`).
-    root: Option<PathBuf>,
     /// The post office thread is running.
     posting: bool,
     meta: HashMap<AiId, Meta>,
@@ -792,11 +790,6 @@ pub struct Sessions {
     touched: HashMap<AiId, std::collections::BTreeSet<String>>,
     /// When each file was last changed with an edit tool, and by whom.
     edit_at: HashMap<String, (AiId, Instant)>,
-    /// Where agents' branch records, plans and reviews are kept between sessions, by
-    /// conversation: in the daemon's own folder for the project (`places`), not in NIBDIR.
-    store: Option<PathBuf>,
-    /// Where agents' work trees are (`$NIBDIR/worktrees`): only one of those is landed.
-    trees: Option<PathBuf>,
     /// A command (or, for an assistant that reports its commands only when they are over, a
     /// whole run) of a session in the shared work tree is under way: what was changed there
     /// when it began, and when that was. What differs when it ends is the session's doing.
@@ -825,9 +818,10 @@ pub fn diff_since(sessions: &Shared, id: AiId) -> Option<DiffTarget> {
 /// project).
 fn review_of(sessions: &Shared, id: AiId) -> Option<(PathBuf, String, PathBuf, Option<work::Record>)> {
     let s = sessions.lock().unwrap();
-    let (dir, agent) = (s.mail.clone()?, s.meta.get(&id)?.id_name.clone());
+    let m = s.meta.get(&id)?;
+    let (dir, agent) = (s.mail.clone()?, m.id_name.clone());
     let rec = work::record(&dir, &agent);
-    let at = rec.as_ref().map(|r| r.dir.clone()).or_else(|| s.root.clone())?;
+    let at = rec.as_ref().map_or_else(|| m.root.clone(), |r| r.dir.clone());
     Some((dir, agent, at, rec))
 }
 
@@ -873,14 +867,16 @@ pub fn diff_targets(sessions: &Shared) -> Vec<(AiId, DiffTarget)> {
 }
 
 /// Land session `id`'s branch on its base (`work::land`): succeeded, and what to tell the user.
-pub fn land(sessions: &Shared, id: AiId, root: &Path, message: &str, keep: bool) -> (bool, String) {
+/// In the agent's own project, which is not the window's any more if the window has moved to
+/// another folder since the agent was opened.
+pub fn land(sessions: &Shared, id: AiId, message: &str, keep: bool) -> (bool, String) {
     let found = {
         let s = sessions.lock().unwrap();
-        s.mail.clone().zip(s.meta.get(&id).map(|m| m.id_name.clone()))
+        s.mail.clone().zip(s.meta.get(&id).map(|m| (m.id_name.clone(), m.root.clone(), m.trees())))
     };
-    let Some((dir, agent)) = found else { return (false, "no such agent".to_string()) };
-    let Some(trees) = sessions.lock().unwrap().trees.clone() else { return (false, "no NIBDIR on this machine: there are no work trees to land".to_string()) };
-    match work::land(&dir, &agent, root, &trees, message, keep) {
+    let Some((dir, (agent, root, trees))) = found else { return (false, "no such agent".to_string()) };
+    let Some(trees) = trees else { return (false, "no NIBDIR on this machine: there are no work trees to land".to_string()) };
+    match work::land(&dir, &agent, &root, &trees, message, keep) {
         Ok(out) => {
             // Its branch is gone: the client hears so.
             mail::report(&dir, &agent, &mail::Report::Work);
@@ -923,6 +919,26 @@ struct Meta {
     scratch: Option<PathBuf>,
     /// It is an auto-reviewer: the mailbox id of the session whose work it reviews.
     reviews: Option<String>,
+    /// Its project: the daemon's root when it was opened. The window may have moved to another
+    /// folder since (another Hello, `change_root`); the agent still works here.
+    root: PathBuf,
+    /// That project's NIBDIR, where its work tree is (`trees`).
+    nibdir: Option<PathBuf>,
+    /// That project's private folder, where its branch, plan and review are kept (`store`).
+    private: Option<PathBuf>,
+}
+
+impl Meta {
+    /// Where its project's work trees are (`$NIBDIR/worktrees`): only one of those is landed.
+    fn trees(&self) -> Option<PathBuf> {
+        self.nibdir.as_ref().map(|d| d.join("worktrees"))
+    }
+
+    /// Where its branch record, plan and review are kept between sessions, by conversation: in
+    /// the daemon's own folder for its project (`places`), not in NIBDIR.
+    fn store(&self) -> Option<PathBuf> {
+        self.private.as_ref().map(|d| d.join("work"))
+    }
 }
 
 /// What a session's reader thread tells the rest: that its turn ended, and which files it
@@ -945,13 +961,12 @@ impl Watch {
         let Some(shared) = self.sessions.upgrade() else { return };
         let root = {
             let s = shared.lock().unwrap();
-            let own_tree = s.mail.as_deref().zip(s.meta.get(&id)).is_some_and(|(dir, m)| work::record(dir, &m.id_name).is_some());
-            if own_tree || !s.meta.contains_key(&id) {
+            let Some(m) = s.meta.get(&id) else { return };
+            if s.mail.as_deref().is_some_and(|dir| work::record(dir, &m.id_name).is_some()) {
                 return;
             }
-            s.root.clone()
+            m.root.clone()
         };
-        let Some(root) = root else { return };
         // git runs without the lock held.
         let before = diff::changed(&root);
         shared.lock().unwrap().windows.insert((id, key.to_string()), (before, Instant::now()));
@@ -962,7 +977,7 @@ impl Watch {
         let Some(shared) = self.sessions.upgrade() else { return };
         let (window, root) = {
             let mut s = shared.lock().unwrap();
-            (s.windows.remove(&(id, key.to_string())), s.root.clone())
+            (s.windows.remove(&(id, key.to_string())), s.meta.get(&id).map(|m| m.root.clone()))
         };
         let (Some((before, since)), Some(root)) = (window, root) else { return };
         let after = diff::changed(&root);
@@ -997,8 +1012,8 @@ impl Watch {
             if s.wpf_off || s.wpf_told.contains(&id) {
                 return;
             }
-            let (Some(root), Some(dir), Some(m)) = (s.root.clone(), s.mail.clone(), s.meta.get(&id)) else { return };
-            (root.clone(), dir.clone(), m.name.clone(), work::record(&dir, &m.id_name))
+            let (Some(dir), Some(m)) = (s.mail.clone(), s.meta.get(&id)) else { return };
+            (m.root.clone(), dir.clone(), m.name.clone(), work::record(&dir, &m.id_name))
         };
         let path = if path.is_relative() { root.join(path) } else { path.to_path_buf() };
         let (path, root) = (work::canonical_near(&path), work::canonical_near(&root));
@@ -1074,7 +1089,7 @@ impl Watch {
                     }
                     // Approval can't wait on it: the agent hears what is wrong, and `nib-work
                     // start` holds it to a plan that passes.
-                    let problems = s.root.as_deref().map(|r| crate::plancheck::check(r, &ask.what)).unwrap_or_default();
+                    let problems = crate::plancheck::check(&m.root, &ask.what);
                     if !problems.is_empty() {
                         let text = format!(
                             "The diagrams in the plan you handed over do not hold, so nib-work start will refuse until you record a fixed plan with nib-work plan (nib-work skill, \"Draw the change\"):\n{}",
@@ -1178,7 +1193,7 @@ impl Sessions {
             .filter(|id| !self.meta[id].task.is_empty())
             .map(|id| {
                 let m = &self.meta[id];
-                let rel = |p: &String| self.root.as_deref().and_then(|r| Path::new(p).strip_prefix(r).ok()).map_or(p.clone(), |r| r.to_string_lossy().into_owned());
+                let rel = |p: &String| Path::new(p).strip_prefix(&m.root).map_or(p.clone(), |r| r.to_string_lossy().into_owned());
                 let mut files: Vec<String> = self.edits.iter().filter(|(_, by)| *by == id).map(|(p, _)| rel(p)).collect();
                 files.sort();
                 mail::Entry {
@@ -1232,8 +1247,12 @@ fn post_office(sessions: std::sync::Weak<Mutex<Sessions>>) {
 fn reviewer_letter(shared: &Shared, dir: &Path, from: &str, op: review::ReviewerOp) {
     let found = {
         let s = shared.lock().unwrap();
-        let root = s.root.clone();
-        s.meta.iter().find(|(_, m)| m.id_name == from || m.name == from).and_then(|(id, m)| Some((*id, m.reviews.clone()?, m.tx.clone(), m.rec.clone(), root)))
+        s.meta.iter().find(|(_, m)| m.id_name == from || m.name == from).and_then(|(id, m)| {
+            let reviewed = m.reviews.clone()?;
+            // The shared folder of the project the reviewed agent works in.
+            let root = s.meta.values().find(|o| o.id_name == reviewed).map(|o| o.root.clone());
+            Some((*id, reviewed, m.tx.clone(), m.rec.clone(), root))
+        })
     };
     let Some((id, reviewed, tx, rec, root)) = found else { return };
     // A round keeps the agent's work as it is now, to compare the next one with: its work
@@ -1280,8 +1299,8 @@ fn route(shared: &Shared, dir: &Path, letter: mail::Letter) {
                 Ok(mail::Report::StepDone(done)) => Some(AiEvent::StepDone(done)),
                 Ok(mail::Report::Work) => {
                     // Kept for when this conversation is reopened in another session.
-                    if let (Some(store), Some(m)) = (&s.store, s.meta.values().find(|m| m.id_name == letter.from)) {
-                        work::persist(dir, &letter.from, store, &m.rec.lock().unwrap().id());
+                    if let Some((store, m)) = s.meta.values().find(|m| m.id_name == letter.from).and_then(|m| Some((m.store()?, m))) {
+                        work::persist(dir, &letter.from, &store, &m.rec.lock().unwrap().id());
                     }
                     Some(AiEvent::Work(work::state(dir, &letter.from)))
                 }
@@ -1294,8 +1313,10 @@ fn route(shared: &Shared, dir: &Path, letter: mail::Letter) {
             }
             return;
         }
-        if let Some(root) = &s.root {
-            history::letter(root, &letter.from, &letter.to, &letter.text, letter.at as i64);
+        // Kept in the project of who wrote it (or, from nib, of whom it is to).
+        let named = |n: &str| s.meta.values().find(|m| m.name == n || m.id_name == n);
+        if let Some(m) = named(&letter.from).or_else(|| named(&letter.to)) {
+            history::letter(&m.root, &letter.from, &letter.to, &letter.text, letter.at as i64);
         }
         let sender = s.meta.iter().find(|(_, m)| m.name == letter.from).map(|(id, _)| *id);
         let to_one = letter.to != "all";
@@ -1366,6 +1387,9 @@ pub struct Dirs<'a> {
     pub nibdir: Option<&'a Path>,
     /// The daemon's own folder for the project (`places`): no agent writes there.
     pub private: Option<&'a Path>,
+    /// The agents' mailbox folder (`mail::path`): one for the daemon's whole life, whichever
+    /// project folder the window is in.
+    pub mailbox: &'a Path,
 }
 
 /// What the user set for a session beside the model: how hard it thinks and what is added to
@@ -1470,30 +1494,29 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
             return Err(RpcError::new(ErrorKind::BadRequest, "stop the current reply before switching models"));
         }
     }
+    // A session that goes on in another (switching models) stays in the project it was in, even
+    // if the window has moved to another folder since.
+    let kept = replace.and_then(|old| s.meta.get(&old)).map(|m| (m.root.clone(), m.nibdir.clone(), m.private.clone()));
+    let (root, dirs) = match &kept {
+        Some((root, nibdir, private)) => (root.as_path(), Dirs { nibdir: nibdir.as_deref(), private: private.as_deref(), ..dirs }),
+        None => (root, dirs),
+    };
     let id = s.next;
     s.next += 1;
     if s.mail.is_none() {
-        s.mail = mail::dir(dirs.scratch);
+        s.mail = mail::dir(dirs.mailbox);
         if let Some(dir) = &s.mail {
             mail::set_wpf(dir, !s.wpf_off);
         }
     }
-    if s.root.is_none() {
-        s.root = Some(root.to_path_buf());
-    }
-    if s.store.is_none() {
-        // What is kept of a conversation to reopen it (its branch, plan and review) is believed
-        // when it comes back, so it is kept where no agent writes. Before v0.4 that was
-        // `$NIBDIR/work`: what is there moves, once.
-        s.store = dirs.private.map(|d| d.join("work"));
-        if let (Some(new), Some(old)) = (&s.store, dirs.nibdir.map(|d| d.join("work"))) {
-            if !new.exists() && old.is_dir() && *new != old {
-                let _ = std::fs::rename(&old, new);
-            }
+    // What is kept of a conversation to reopen it (its branch, plan and review) is believed when
+    // it comes back, so it is kept where no agent writes (`Meta::store`). Before v0.4 that was
+    // `$NIBDIR/work`: what is there moves, once.
+    let store = dirs.private.map(|d| d.join("work"));
+    if let (Some(new), Some(old)) = (&store, dirs.nibdir.map(|d| d.join("work"))) {
+        if !new.exists() && old.is_dir() && *new != old {
+            let _ = std::fs::rename(&old, new);
         }
-    }
-    if s.trees.is_none() {
-        s.trees = dirs.nibdir.map(|d| d.join("worktrees"));
     }
     if !std::mem::replace(&mut s.posting, true) {
         let weak = Arc::downgrade(sessions);
@@ -1621,8 +1644,8 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
         // A reopened conversation: its branch, plan and review come back, and the files it
         // changed with its edit tools are its again (the session that knew is gone).
         if let Some(past) = resume.filter(|_| replace.is_none()) {
-            if let (Some(dir), Some(store)) = (s.mail.clone(), s.store.clone()) {
-                work::restore(&dir, &name, &store, past);
+            if let (Some(dir), Some(store)) = (s.mail.clone(), &store) {
+                work::restore(&dir, &name, store, past);
                 mail::report(&dir, &name, &mail::Report::Work);
             }
             let edited = history::load(root, past).map(|(_, entries)| entries).unwrap_or_default().into_iter().filter_map(|e| match e {
@@ -1631,7 +1654,7 @@ fn open_ready(sessions: &Shared, replace: Option<AiId>, agent: AiAgent, model: O
             });
             s.touched.entry(id).or_default().extend(edited);
         }
-        s.meta.insert(id, Meta { id_name: name, name: called, agent, model, task, mode, busy: watch.busy, tx, rec: watch.rec, scratch: own_scratch, reviews: reviewed });
+        s.meta.insert(id, Meta { id_name: name, name: called, agent, model, task, mode, busy: watch.busy, tx, rec: watch.rec, scratch: own_scratch, reviews: reviewed, root: root.to_path_buf(), nibdir: dirs.nibdir.map(Path::to_path_buf), private: dirs.private.map(Path::to_path_buf) });
     }
     if !carry.is_empty() {
         if let (Some(dir), Some(m)) = (&s.mail, s.meta.get(&id)) {
@@ -3310,7 +3333,7 @@ pub fn close(sessions: &Shared, id: AiId) {
         if let Some(m) = &ended {
             crate::tokens::revoke(&m.id_name);
         }
-        let ended = ended.and_then(|m| Some((s.root.clone()?, m.scratch?, m.id_name)));
+        let ended = ended.and_then(|m| Some((m.root, m.scratch?, m.id_name)));
         (s.map.remove(&id), s.frozen.remove(&id), ended)
     };
     if let Some(s) = session {
@@ -3338,9 +3361,9 @@ impl Drop for Sessions {
             end(s);
         }
         // The window closed: every agent ended, and with it the work trees they made.
-        if let Some(root) = &self.root {
-            for dir in self.meta.values().filter_map(|m| m.scratch.as_ref()) {
-                crate::git::remove_worktrees_under(root, dir);
+        for m in self.meta.values() {
+            if let Some(dir) = &m.scratch {
+                crate::git::remove_worktrees_under(&m.root, dir);
             }
         }
     }
@@ -3351,7 +3374,58 @@ mod tests {
     use super::*;
 
     fn test_open(shared: &Shared, replace: Option<AiId>, agent: AiAgent, model: &str, root: &Path, tx: &Sender<ServerMsg>) -> Result<AiId, RpcError> {
-        open_ready(shared, replace, agent, Some(model.into()), Tuning::default(), true, AiMode::Auto, None, root, Dirs { scratch: Some(root), nibdir: Some(root), private: Some(root) }, tx.clone(), root.join("missing-assistant"))
+        open_ready(shared, replace, agent, Some(model.into()), Tuning::default(), true, AiMode::Auto, None, root, Dirs { scratch: Some(root), nibdir: Some(root), private: Some(root), mailbox: &root.join("mailbox") }, tx.clone(), root.join("missing-assistant"))
+    }
+
+    /// The window moved from project A to project B on the same daemon (`change_root`), and an
+    /// agent was opened in each. Each lands, keeps and reviews its work in its own project: B's
+    /// is not held to A's NIBDIR. One that switches models after the move stays in A.
+    #[test]
+    fn agents_keep_the_project_they_were_opened_in() {
+        let base = std::env::temp_dir().join(format!("nibd-two-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mailbox = base.join("scratch-a").join("mailbox");
+        let project = |p: &str| {
+            let (root, nibdir, private, scratch) = (base.join(p), base.join(format!("nibdir-{p}")), base.join(format!("private-{p}")), base.join(format!("scratch-{p}")));
+            for d in [&root, &nibdir, &private, &scratch] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            (root, nibdir, private, scratch)
+        };
+        let (a, b) = (project("a"), project("b"));
+        let shared: Shared = Default::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let open = |replace: Option<AiId>, (root, nibdir, private, scratch): &(PathBuf, PathBuf, PathBuf, PathBuf)| {
+            let dirs = Dirs { scratch: Some(scratch), nibdir: Some(nibdir), private: Some(private), mailbox: &mailbox };
+            open_ready(&shared, replace, AiAgent::Codex, Some("m".into()), Tuning::default(), true, AiMode::Auto, None, root, dirs, tx.clone(), base.join("missing-assistant")).unwrap()
+        };
+        let in_a = open(None, &a);
+        let in_b = open(None, &b);
+        let (name_b, mail) = {
+            let s = shared.lock().unwrap();
+            assert_eq!(s.mail.as_ref(), Some(&mailbox), "one mailbox, whichever folder the window is in");
+            assert_eq!((s.meta[&in_a].trees(), s.meta[&in_a].store()), (Some(a.1.join("worktrees")), Some(a.2.join("work"))));
+            assert_eq!((s.meta[&in_b].trees(), s.meta[&in_b].store()), (Some(b.1.join("worktrees")), Some(b.2.join("work"))));
+            assert_eq!(s.meta[&in_b].root, b.0);
+            (s.meta[&in_b].id_name.clone(), s.mail.clone().unwrap())
+        };
+        // B's agent started a branch: its work tree is in B's NIBDIR, and landing takes it there.
+        let tree = b.1.join("worktrees").join("thing");
+        std::fs::create_dir_all(&tree).unwrap();
+        let record = work::Record { branch: "nib/feat/thing".into(), base: "main".into(), tree: tree.clone(), dir: tree };
+        std::fs::create_dir_all(work::kept_dir(&mail, &name_b)).unwrap();
+        std::fs::write(work::kept_dir(&mail, &name_b).join(format!("{name_b}.json")), serde_json::to_vec(&record).unwrap()).unwrap();
+        let (ok, said) = land(&shared, in_b, "m", false);
+        assert!(!ok && !said.contains("is not a work tree nib-work made"), "{said}");
+        // A's agent switches models while the window is in B: it stays in A.
+        let switched = open(Some(in_a), &b);
+        {
+            let s = shared.lock().unwrap();
+            let m = &s.meta[&switched];
+            assert_eq!((&m.root, m.trees()), (&a.0, Some(a.1.join("worktrees"))));
+        }
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3423,7 +3497,7 @@ mod tests {
         assert!(shared.lock().unwrap().meta.contains_key(&fourth));
         assert_eq!(history::list(&root, "")[0].agent, AiAgent::Grok);
         close(&shared, fourth);
-        let reopened = open_ready(&shared, None, AiAgent::Grok, Some("another-model".into()), Tuning::default(), true, AiMode::Auto, Some(&history_id), &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) }, tx, root.join("missing-assistant")).unwrap();
+        let reopened = open_ready(&shared, None, AiAgent::Grok, Some("another-model".into()), Tuning::default(), true, AiMode::Auto, Some(&history_id), &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root), mailbox: &root.join("mailbox") }, tx, root.join("missing-assistant")).unwrap();
         assert_eq!(plan(&shared, reopened).as_deref(), Some("# Parser\nRun escaped quote tests"));
         assert_eq!(review(&shared, reopened).comments[0].body, "Cover escaped quotes");
         assert!(shared.lock().unwrap().carry[&reopened].contains("parser-tree"));
@@ -3452,7 +3526,7 @@ mod tests {
             r.event(&AiEvent::Text("Parser changed; tests still need running.".into()));
             r.id()
         };
-        let new = open_ready(&shared, Some(old), AiAgent::Claude, Some("opus".into()), Tuning::default(), true, AiMode::Auto, None, &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) }, tx, exe).unwrap();
+        let new = open_ready(&shared, Some(old), AiAgent::Claude, Some("opus".into()), Tuning::default(), true, AiMode::Auto, None, &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root), mailbox: &root.join("mailbox") }, tx, exe).unwrap();
         send(&shared, new, "Run the tests now", &[]);
         loop {
             let msg = rx.recv_timeout(Duration::from_secs(5)).expect("the stand-in should answer");
@@ -3529,7 +3603,7 @@ done
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let shared: Shared = Default::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        let id = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, None, &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) }, tx, exe).unwrap();
+        let id = open_ready(&shared, None, AiAgent::Claude, None, Tuning::default(), true, AiMode::Auto, None, &root, Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root), mailbox: &root.join("mailbox") }, tx, exe).unwrap();
         remote(&shared, id, true);
         loop {
             let msg = rx.recv_timeout(Duration::from_secs(5)).expect("the message from the phone");
@@ -3596,7 +3670,8 @@ done
         );
         std::fs::write(&exe, script).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dirs = || Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root) };
+        let mailbox = root.join("mailbox");
+        let dirs = || Dirs { scratch: Some(&root), nibdir: Some(&root), private: Some(&root), mailbox: &mailbox };
         let shared: Shared = Default::default();
         let (tx, rx) = std::sync::mpsc::channel();
         // What chat `id` heard, until (and with) the first event `last` matches.
@@ -3705,10 +3780,9 @@ done
         let shared: Shared = Default::default();
         let (tx, _rx) = std::sync::mpsc::channel();
         let watch = Watch { sessions: Arc::downgrade(&shared), busy: Arc::new(AtomicBool::new(false)), rec: Arc::new(Mutex::new(history::Recorder::new(&root, AiAgent::Claude, None))) };
-        let meta = |id_name: &str, scratch: &Path| Meta { id_name: id_name.into(), name: id_name.into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: Some(scratch.to_path_buf()), reviews: None };
+        let meta = |id_name: &str, scratch: &Path| Meta { id_name: id_name.into(), name: id_name.into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: Some(scratch.to_path_buf()), reviews: None, root: root.clone(), nibdir: None, private: None };
         {
             let mut s = shared.lock().unwrap();
-            s.root = Some(root.clone());
             // Sessions 1 and 3 are the same agent (3 took over after a model switch); 2 another.
             s.meta.insert(1, meta("claude-1", &mine));
             s.meta.insert(3, meta("claude-1", &mine));
@@ -3749,9 +3823,8 @@ done
         let watch = Watch { sessions: Arc::downgrade(&shared), busy: Arc::new(AtomicBool::new(false)), rec: Arc::new(Mutex::new(history::Recorder::new(&root, AiAgent::Claude, None))) };
         {
             let mut s = shared.lock().unwrap();
-            s.root = Some(root.clone());
             s.mail = Some(mailbox.clone());
-            let m = Meta { id_name: "claude-1".into(), name: "add-sum".into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx, rec: watch.rec.clone(), scratch: None, reviews: None };
+            let m = Meta { id_name: "claude-1".into(), name: "add-sum".into(), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx, rec: watch.rec.clone(), scratch: None, reviews: None, root: root.clone(), nibdir: None, private: None };
             s.meta.insert(1, m);
         }
         let letters = || mail::collect(&mailbox);
@@ -3823,9 +3896,8 @@ done
         let watch = Watch { sessions: Arc::downgrade(&shared), busy: Arc::new(AtomicBool::new(false)), rec: Arc::new(Mutex::new(history::Recorder::new(&dir, AiAgent::Claude, None))) };
         {
             let mut s = shared.lock().unwrap();
-            s.root = Some(dir.clone());
             for id in [1, 2] {
-                let m = Meta { id_name: format!("claude-{id}"), name: format!("claude-{id}"), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: None, reviews: None };
+                let m = Meta { id_name: format!("claude-{id}"), name: format!("claude-{id}"), agent: AiAgent::Claude, model: None, task: "t".into(), mode: AiMode::Auto, busy: watch.busy.clone(), tx: tx.clone(), rec: watch.rec.clone(), scratch: None, reviews: None, root: dir.clone(), nibdir: None, private: None };
                 s.meta.insert(id, m);
             }
         }
