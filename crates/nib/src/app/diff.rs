@@ -1421,12 +1421,14 @@ impl App {
 }
 
 impl View {
-    /// Forget everything about the project (the root or the connection changed).
-    pub(super) fn reset(&mut self) {
+    /// Forget everything about the project (the root or the connection changed). The agents
+    /// stay with the daemon (`agents_stay`: another folder on the same one), each in the project
+    /// it was opened in: their branches stay known, to be landed there.
+    pub(super) fn reset(&mut self, agents_stay: bool) {
         let poll = self.poll;
-        // Agents and their branches belong to the old daemon too.
         let scope = if agent_of(self.scope).is_some() || self.scope == DiffScope::Everyone { DiffScope::Head } else { self.scope };
-        *self = View { scope, poll, polling: self.polling, height: self.height, plan_hidden: self.plan_hidden, ..Default::default() };
+        let (work, landing) = if agents_stay { (std::mem::take(&mut self.work), self.landing) } else { Default::default() };
+        *self = View { scope, poll, polling: self.polling, height: self.height, plan_hidden: self.plan_hidden, work, landing, ..Default::default() };
     }
 
     /// The plan pane shows.

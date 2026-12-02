@@ -340,7 +340,8 @@ impl App {
         crate::forward::clear();
         // Answers about the old root would land in the new tree.
         self.pending.retain(|_, p| !matches!(p, Pending::Tree | Pending::TreeGit | Pending::TreeFs { .. } | Pending::Git { .. } | Pending::GitDetails));
-        self.reset_project_state();
+        // Same daemon: the agents go on, each in the project it was opened in.
+        self.reset_project_state(true);
         // The new language server knows no open documents yet.
         for t in &mut self.tabs {
             t.lsp_synced = None;
@@ -436,7 +437,7 @@ impl App {
 
     /// Another project folder: the file tree, git and the diff start over (whether the panels
     /// are open stays as it was).
-    fn reset_project_state(&mut self) {
+    fn reset_project_state(&mut self, agents_stay: bool) {
         let open = self.tree.open;
         self.tree = Default::default();
         self.tree.open = open;
@@ -444,7 +445,7 @@ impl App {
         let open = self.git_ui.open;
         self.git_ui = Default::default();
         self.git_ui.open = open;
-        self.diff.reset();
+        self.diff.reset(agents_stay);
     }
 
     /// Everything that belongs to the machine the window was connected to.
@@ -461,7 +462,7 @@ impl App {
         crate::forward::clear();
         self.terms_visible = false;
         self.last_term = None;
-        self.reset_project_state();
+        self.reset_project_state(false);
         self.ai = self.ai.for_another_machine();
         self.code = Default::default();
         self.preview_tab = None;

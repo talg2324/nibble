@@ -4257,6 +4257,31 @@ mod tests {
         assert!(a.ai.chats.iter().all(|c| c.auto.reviews.is_none() && !matches!(c.session, Session::Ready(7))));
     }
 
+    /// Another folder on the same daemon: the agents go on in theirs, so their branches stay
+    /// known, and one that says it is done is still landed, not just accepted.
+    #[test]
+    fn an_agents_branch_still_lands_after_the_window_changes_folder() {
+        let keep = if cfg!(target_os = "macos") { "cmd+alt+enter" } else { "ctrl+alt+enter" };
+        let mut a = chatting();
+        say(&mut a, "fix it");
+        let work = nib_proto::AiWork { branch: Some("nib/fix/it".into()), dir: Some("/w/it".into()), base: Some("main".into()), plan: None, review: None };
+        event(&mut a, 7, AiEvent::Work(work));
+        a.link = super::super::Link::Live;
+        let _ = a.change_root("/elsewhere".into());
+        assert_eq!(a.launch.root, "/elsewhere", "the folder changed");
+        assert!(a.diff_branch(7).is_some(), "its branch is still known");
+        event(&mut a, 7, AiEvent::TurnDone { error: None });
+        event(&mut a, 7, AiEvent::Finished(nib_proto::AiFinished { asked: "Fix it".into(), found: None, did: "Fixed it".into(), ..Default::default() }));
+        assert!(!a.ai.turns.iter().any(|t| t.text.contains("not auto-reviewed")), "{:?}", a.ai.turns.last().map(|t| &t.text));
+        if opening(&a).is_some() {
+            let req = opening(&a).unwrap();
+            let _ = a.on_server(ServerMsg::Response { id: req, result: Ok(Response::AiOpened { id: 8 }) });
+            event(&mut a, 8, AiEvent::Review(nib_proto::AiReview::Approved { note: String::new(), threads: 0, open: 0 }));
+        }
+        key(&mut a, keep);
+        assert!(a.pending.values().any(|p| matches!(p, Pending::WorkLand { id: 7, keep: true })), "landed, not just accepted");
+    }
+
     /// The reviewer's assistant, model and thinking level are picked in the auto-review pane:
     /// another assistant resets the other two; the reviewer opens on what was picked, and a
     /// model picked with no assistant of its own counts only where the agent's assistant has it.

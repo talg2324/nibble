@@ -2672,6 +2672,7 @@ impl PerTurn {
         };
         let stdout = child.stdout.take().expect("piped");
         let errors = stderr_tail(child.stderr.take().expect("piped"));
+        let pid = child.id();
         *self.child.lock().unwrap() = Some(child);
         let me = Arc::clone(self);
         thread::spawn(move || {
@@ -2702,8 +2703,9 @@ impl PerTurn {
                 }
             }
             let tail = errors.join().unwrap_or_default();
-            // Closed meanwhile: `close` took the child and stopped it.
-            let code = me.child.lock().unwrap().take().and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+            // Closed meanwhile: `close` took the child and stopped it. Once the turn was over the
+            // next message may have started a run of its own: that child is not ours to take.
+            let code = own_child(&me.child, pid).and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
             if let Some(id) = shot.session.take() {
                 if purpose == Run::Chat {
                     me.watch.rec.lock().unwrap().session(&id);
@@ -2786,6 +2788,13 @@ impl PerTurn {
 fn codex_rpc(input: &mut ChildStdin, value: &Value) -> std::io::Result<()> {
     writeln!(input, "{value}")?;
     input.flush()
+}
+
+/// A run's own child, taken from the session's slot; `None` when it was stopped meanwhile, or
+/// when the slot holds the next run's.
+fn own_child(slot: &Mutex<Option<Child>>, pid: u32) -> Option<Child> {
+    let mut slot = slot.lock().unwrap();
+    if slot.as_ref().map(Child::id) == Some(pid) { slot.take() } else { None }
 }
 
 /// App-server's item names are camelCase; the existing Codex event reader uses exec's snake_case.
@@ -2878,6 +2887,7 @@ impl PerTurn {
             let _ = self.tx.send(ServerMsg::Notify(ServerNotify::AiEvent { id: self.id, event: AiEvent::TurnDone { error: Some(format!("initializing Codex app-server: {e}")) } }));
             return;
         }
+        let pid = child.id();
         *self.codex_input.lock().unwrap() = Some(input);
         *self.child.lock().unwrap() = Some(child);
         let me = Arc::clone(self);
@@ -2892,6 +2902,7 @@ impl PerTurn {
             let mut summary = String::new();
             let mut failure = None;
             let mut context_window = None;
+            let mut ended = Vec::new();
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -2976,13 +2987,19 @@ impl PerTurn {
                         e => !matches!(e, AiEvent::TurnDone { .. }),
                     });
                 }
+                // The turn's end is told once this app-server is gone: the next message may start
+                // another at once, and must not find this one's stdin and process in their slots.
+                if method == "turn/completed" { ended = events; break }
                 if !events.into_iter().all(&send) { return }
-                if method == "turn/completed" { break }
             }
-            me.codex_input.lock().unwrap().take();
-            me.codex_questions.lock().unwrap().clear();
-            let code = me.child.lock().unwrap().take().and_then(|mut c| { let _ = c.kill(); c.wait().ok() }).and_then(|s| s.code());
+            let ours = me.child.lock().unwrap().as_ref().map(Child::id) == Some(pid);
+            if ours {
+                me.codex_input.lock().unwrap().take();
+                me.codex_questions.lock().unwrap().clear();
+            }
+            let code = own_child(&me.child, pid).and_then(|mut c| { let _ = c.kill(); c.wait().ok() }).and_then(|s| s.code());
             let tail = errors.join().unwrap_or_default();
+            if !ended.into_iter().all(&send) { return }
             if purpose == Run::Compact {
                 let summary = summary.trim();
                 let error = (summary.is_empty() || failure.is_some()).then(|| failure.unwrap_or_else(|| format!("Codex gave no summary: {tail}")));
@@ -4380,6 +4397,26 @@ done
         assert!(matches!(&codex_app_event(&mut shot, "item/started", &started)[..], [AiEvent::Step(_)]));
         assert!(matches!(&codex_app_event(&mut shot, "item/completed", &finished)[..], [AiEvent::StepDone(d)] if d.ok && d.output == "/p\n"));
         assert_eq!(codex_app_event(&mut shot, "turn/completed", &serde_json::json!({ "turn": { "status":"completed" } })), [AiEvent::TurnDone { error: None }]);
+    }
+
+    /// A run that ends takes only its own child from the session's slot: once its turn was told
+    /// over, the slot may hold the next run's, which it must not stop ("Codex was stopped").
+    #[cfg(unix)]
+    #[test]
+    fn a_run_takes_only_its_own_child() {
+        let spawn = || Command::new("sleep").arg("5").spawn().unwrap();
+        let (mut old, next) = (spawn(), spawn());
+        let (old_pid, next_pid) = (old.id(), next.id());
+        let slot = Mutex::new(Some(next));
+        assert!(own_child(&slot, old_pid).is_none(), "the next run's child is not the old run's to take");
+        assert_eq!(slot.lock().unwrap().as_ref().map(Child::id), Some(next_pid), "and it stays in the slot");
+        let mut mine = own_child(&slot, next_pid).expect("its own child is taken");
+        assert!(slot.lock().unwrap().is_none());
+        assert!(own_child(&slot, next_pid).is_none(), "stopped meanwhile: nothing to take");
+        for c in [&mut old, &mut mine] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 
     #[cfg(unix)]
