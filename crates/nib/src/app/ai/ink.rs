@@ -160,33 +160,23 @@ pub(super) fn output_tail(s: &str) -> Inked {
     }
     let skipped = s[..start].matches('\n').count();
     let base = s.as_ptr() as usize;
-    let pieces = output(&s[start..])
-        .into_iter()
-        .map(|(t, k)| {
-            // Every piece is a slice of `s`, but the newlines `output` adds itself.
-            let at = t.as_ptr() as usize;
-            if (base..base + s.len()).contains(&at) {
-                let a = at - base;
-                (a..a + t.len(), k)
-            } else {
-                (0..0, k)
-            }
-        })
-        .collect::<Vec<_>>();
-    // The added newlines: put back where they are in `s`.
-    let mut fixed = Vec::with_capacity(pieces.len());
+    let mut pieces = Vec::new();
     let mut end = start;
-    for (r, k) in pieces {
-        if r.is_empty() {
-            let nl = end + s[end..].find('\n').unwrap_or(0);
-            fixed.push((nl..nl + 1, k));
+    // Empty pieces show nothing; dropping them also keeps them from passing for an added newline.
+    for (t, k) in output(&s[start..]).into_iter().filter(|(t, _)| !t.is_empty()) {
+        let at = t.as_ptr() as usize;
+        if (base..base + s.len()).contains(&at) {
+            let a = at - base;
+            end = a + t.len();
+            pieces.push((a..end, k));
+        } else if let Some(n) = s[end..].find('\n') {
+            // A newline `output` added itself: put back where it is in `s`.
+            let nl = end + n;
+            pieces.push((nl..nl + 1, k));
             end = nl + 1;
-        } else {
-            end = r.end;
-            fixed.push((r, k));
         }
     }
-    Inked { skipped, pieces: fixed }
+    Inked { skipped, pieces }
 }
 
 fn line<'a>(l: &'a str, diff: bool, out: &mut Vec<(&'a str, Ink)>) {
@@ -370,5 +360,17 @@ mod tests {
         let t = output_tail(&wide);
         assert_eq!(t.skipped, 1);
         assert_eq!(&wide[t.pieces[0].0.clone()], "end");
+    }
+
+    #[test]
+    fn tail_with_empty_pieces_keeps_newlines_in_place() {
+        // An empty numbered line, a bare hash and a bare `path:1:` each colour to an empty piece,
+        // which once passed for an added newline and shifted the rest onto a multi-byte char.
+        for s in ["   1→\n✓ done", "abc1234\n⎿ x", "a.rs:1:\n→", "x\n     2→"] {
+            let t = output_tail(s);
+            let back: Vec<(&str, Ink)> = t.pieces.iter().map(|(r, k)| (&s[r.clone()], *k)).collect();
+            let want: Vec<(&str, Ink)> = output(s).into_iter().filter(|(p, _)| !p.is_empty()).collect();
+            assert_eq!(back, want, "{s:?}");
+        }
     }
 }
