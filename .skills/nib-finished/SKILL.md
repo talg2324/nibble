@@ -15,9 +15,9 @@ their next message), send review comments back, or not yet (they write to you ag
 nib-mail done --asked "WHAT YOU WERE ASKED" [--found "WHAT YOU FOUND OUT"] --did "WHAT YOU DID"
 ```
 
-- With **auto-review** on, nib's reviewer reads your work before the user is asked: its comments
-  come back to you as a review round (nib-work skill, "A review"); answer them and run
-  `nib-mail done` again.
+- With **auto-review** on, nib's reviewer reads your work before the user is asked: your summary
+  shows as handed over (not finished) until it signs off, and its comments come back to you as
+  a review round (nib-work skill, "A review"); answer them and run `nib-mail done` again.
 - **At most 100 words, all three parts together.** Over that, the command refuses: shorten and
   run it again.
 - `--asked`: the job in one sentence, as the user meant it, not their whole message.
@@ -26,7 +26,10 @@ nib-mail done --asked "WHAT YOU WERE ASKED" [--found "WHAT YOU FOUND OUT"] --did
 - `--did`: what changed — files, commands, results of the checks you ran. Say plainly what is
   not done or not verified.
 
-Run it as the last thing in your turn, after your normal reply, then stop. If the user writes
+Run it as the last thing in your turn, after your normal reply, then stop. Keep that reply to
+a line or two: the summary nib shows is what the user reads, so do not tell the story twice,
+and do not tell them it is ready to land, or to land it: a reviewer may read it first, and nib
+says what comes next. If the user writes
 to you again, the job is not finished: go on, and run `nib-mail done` again when it is.
 
 ## Before you run it: where is your work?

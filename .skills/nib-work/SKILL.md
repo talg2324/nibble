@@ -174,7 +174,8 @@ As the **nib-finished** skill says (at most 100 words; say what is not done or n
 It refuses, naming the files, while anything you changed is still changed in the project
 folder: `nib-work carry`, check, and run it again.
 `--did` becomes the subject of the commit that lands your work, so start it with what changed.
-Run it last, then stop.
+Run it last, then stop. Your reply before it: a line or two, not the summary again, and not
+"ready for you to land" (with auto-review on, a reviewer reads it first).
 
 What comes back:
 

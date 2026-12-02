@@ -2063,6 +2063,25 @@ impl App {
                     });
                     mark(emoji("✅"), card.into())
                 }
+                (Who::Handed, _) => {
+                    // Its word that it is done, with its reviewer: not finished yet, so no ✅
+                    // and not green; it turns into the finish when the review ends.
+                    let color = th.agent_review;
+                    let title = format!("Handed over · auto-review ({}): the reviewer reads it before you are asked", ai.auto.level);
+                    let mut card = column![text(title).size(12).color(color)].spacing(4);
+                    let blocks = Blocks::new(&ai.feed_sel, shown, i, sel_bg);
+                    for line in t.text.lines() {
+                        let (head, rest) = line.split_once(": ").unwrap_or(("", line));
+                        let line = [Span::new(format!("{head}  ")).color(color).font(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT }), Span::new(rest.to_string()).color(fg)];
+                        card = card.push(blocks.block(&line, true).size(12.0));
+                    }
+                    let card = container(with_copy(card.into(), i, true)).padding([8, 10]).width(Length::Fill).style(move |_| container::Style {
+                        background: Some(Color { a: 0.08, ..color }.into()),
+                        border: Border { color, width: 1.0, radius: 6.0.into() },
+                        ..Default::default()
+                    });
+                    mark(self.ai_magnifier(color, 13.0), card.into())
+                }
                 (Who::Review, _) => {
                     let color = th.agent_review;
                     let blocks = Blocks::new(&ai.feed_sel, shown, i, sel_bg);

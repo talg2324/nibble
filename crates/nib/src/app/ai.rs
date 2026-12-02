@@ -70,6 +70,9 @@ enum Who {
     Mail,
     /// The agent's word that its job is done (`AiEvent::Finished`).
     Done,
+    /// That word held for its auto-reviewer: handed over, not finished yet (`review`). Turns
+    /// into `Done`, with what the review came to, when the review ends.
+    Handed,
     /// What its auto-review is at (`review`): a round sent, a sign-off.
     Review,
 }
@@ -2388,7 +2391,7 @@ impl App {
             "pulling": ai.pulling.as_ref().map(|p| json!({ "model": p.model, "status": p.status, "completed": p.completed, "total": p.total })),
             "deleting": ai.deleting.iter().collect::<Vec<_>>(),
             "turns": ai.turns.len(),
-            "messages": ai.turns.iter().filter(|t| t.who != Who::Step).map(|t| json!({ "from": match t.who { Who::User => "user", Who::Assistant => "assistant", Who::Note | Who::Step => "nib", Who::Mail => "mail", Who::Done => "finished", Who::Review => "review" }, "text": t.text })).collect::<Vec<_>>(),
+            "messages": ai.turns.iter().filter(|t| t.who != Who::Step).map(|t| json!({ "from": match t.who { Who::User => "user", Who::Assistant => "assistant", Who::Note | Who::Step => "nib", Who::Mail => "mail", Who::Done => "finished", Who::Handed => "handed-over", Who::Review => "review" }, "text": t.text })).collect::<Vec<_>>(),
             "steps": ai.turns.iter().filter_map(|t| t.step.as_ref()).map(stage::step_json).collect::<Vec<_>>(),
             "shown": ai.shown(),
             "thread": ai.thread,
@@ -4152,6 +4155,11 @@ mod tests {
         // Held: a reviewer is starting, under it, with nib's brief and the level's prompt.
         assert!(!a.ai.accepting && a.ai.finished.is_none() && a.ai.auto.under_review());
         assert_eq!(stage::state_of(&a.ai.chats[0]), ("under review".to_string(), stage::Tone::Review));
+        // Shown as handed over, not as finished, and said once (no bubble beside it).
+        let handed = |a: &App| a.ai.chats[0].turns.iter().filter(|t| t.who == Who::Handed).count();
+        let finished = |a: &App| a.ai.chats[0].turns.iter().filter(|t| t.who == Who::Done).count();
+        let (done_before, reviews_before) = (finished(&a), a.ai.chats[0].turns.iter().filter(|t| t.who == Who::Review).count());
+        assert_eq!(handed(&a), 1);
         assert_eq!(a.ai.chats.len(), 2);
         let r = &a.ai.chats[1];
         assert!(r.auto.reviews == Some(a.ai.chats[0].key) && a.ai.chats[0].auto.reviewer == Some(r.key));
@@ -4170,10 +4178,17 @@ mod tests {
         event(&mut a, 7, AiEvent::TurnDone { error: None });
         event(&mut a, 7, done());
         assert!(!a.ai.accepting && a.ai.chats[1].turns.last().is_some_and(|t| t.text.contains("answered round 1") && t.text.contains("last look")));
+        assert_eq!((handed(&a), finished(&a)), (2, done_before), "each handover is kept; none is a finish yet");
         // Signed off: asked now, with the summary.
         event(&mut a, 8, AiEvent::Review(nib_proto::AiReview::Approved { note: "Fine now.".into(), threads: 2, open: 0 }));
         assert!(a.ai.accepting && a.ai.finished.is_some() && !a.ai.auto.under_review());
         assert_eq!(a.ai.auto.summary().unwrap(), "Auto-reviewed (low): signed off after 1 round · 2 threads · 2 accepted · 0 open");
+        // The last handover is the finish now, carrying what the review came to; no bubble repeats it.
+        assert_eq!((handed(&a), finished(&a)), (1, done_before + 1));
+        let last = a.ai.chats[0].turns.iter().rfind(|t| t.who == Who::Done).unwrap();
+        assert!(last.text.ends_with("\nReview: Auto-reviewed (low): signed off after 1 round · 2 threads · 2 accepted · 0 open\nThe reviewer: Fine now."));
+        // Only the round's bubble was added: no "reads the plan", "looks again" or sign-off bubble.
+        assert_eq!(a.ai.chats[0].turns.iter().filter(|t| t.who == Who::Review).count(), reviews_before + 1);
         let json = a.ai_state_json();
         assert_eq!(json["chats"][0]["review"]["reviewer"], 1);
         assert_eq!(json["chats"][1]["review"]["reviews"], 0);
@@ -4185,7 +4200,12 @@ mod tests {
         assert!(a.ai.auto.under_review() && a.ai.auto.rounds == 0 && a.ai.chats.len() == 2);
         let _ = a.update(Message::Ai(Msg::ReviewSkip));
         assert!(a.ai.accepting && a.ai.chats.len() == 1 && a.ai.auto.reviewer.is_none());
-        assert!(a.ai.auto.summary().unwrap().starts_with("Auto-review (low) skipped by you"));
+        assert!(a.ai.auto.summary().unwrap().starts_with("Auto-review (low) skipped by you after no rounds"));
+        // A sign-off with nothing to say says so, without counters.
+        let mut quiet = review::Auto { level: "medium".into(), end: Some(review::End::Approved(String::new())), ..Default::default() };
+        assert_eq!(quiet.summary().unwrap(), "Auto-reviewed (medium): signed off, no comments");
+        quiet.rounds = 1;
+        assert_eq!(quiet.summary().unwrap(), "Auto-reviewed (medium): signed off after 1 round");
         // Ending an agent ends its reviewer.
         key(&mut a, "esc");
         say(&mut a, "again");

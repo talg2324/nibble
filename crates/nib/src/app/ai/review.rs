@@ -65,11 +65,16 @@ impl Auto {
             1 => "1 round".to_string(),
             n => format!("{n} rounds"),
         };
-        let threads = format!("{} thread{} · {} accepted · {} open", self.threads, if self.threads == 1 { "" } else { "s" }, self.threads - self.open.min(self.threads), self.open);
+        // Its comments, when it wrote any.
+        let threads = match self.threads {
+            0 => String::new(),
+            n => format!(" · {n} thread{} · {} accepted · {} open", if n == 1 { "" } else { "s" }, n - self.open.min(n), self.open),
+        };
         let s = match end {
-            End::Approved(_) => format!("Auto-reviewed ({}): signed off after {rounds} · {threads}", self.level),
-            End::Skipped => format!("Auto-review ({}) skipped by you after {rounds} · {threads}", self.level),
-            End::Limit => format!("Auto-review ({}): not signed off after {rounds} · {threads}: you decide", self.level),
+            End::Approved(_) if self.rounds == 0 && self.threads == 0 => format!("Auto-reviewed ({}): signed off, no comments", self.level),
+            End::Approved(_) => format!("Auto-reviewed ({}): signed off after {rounds}{threads}", self.level),
+            End::Skipped => format!("Auto-review ({}) skipped by you after {rounds}{threads}", self.level),
+            End::Limit => format!("Auto-review ({}): not signed off after {rounds}{threads}: you decide", self.level),
         };
         // No branch: what was reviewed is the files nib saw it change in the user's folder.
         Some(if self.shared { format!("{s} · reviewed in your folder: the files nib saw it change; your own and other agents' edits there may show") } else { s })
@@ -136,7 +141,8 @@ impl App {
         c.auto.shared = shared;
         c.auto.held = Some(f.clone());
         c.auto.answering = false;
-        c.turns.push(Turn::new(Who::Done, f.text()));
+        // Handed over, not finished: it turns into the finish when the review ends.
+        c.turns.push(Turn::new(Who::Handed, f.text()));
         let reviewer = c.auto.reviewer.and_then(|k| self.ai_chat_ix(k)).filter(|j| Self::ai_session_of(&self.ai.chats[*j]).is_some());
         match reviewer {
             Some(j) => {
@@ -152,7 +158,6 @@ impl App {
                     format!("(nib: the agent answered round {rounds} and says it is done again:\n{}\nRead its answers (`nib-review comments --all`) and what changed since your round (`nib-review work` has the command). Resolve what is settled, reopen or add what is not, then send or approve.{last})", f.text())
                 };
                 self.ai_tell(rid, text);
-                self.ai.chats[i].turns.push(Turn::new(Who::Review, format!("auto-review ({level}): the reviewer looks again")));
                 Some(Task::none())
             }
             None => Some(self.ai_review_open(i, &level, f)),
@@ -203,7 +208,6 @@ impl App {
         let j = self.ai.chats.len() - 1;
         let c = &mut self.ai.chats[i];
         c.auto.reviewer = Some(key);
-        c.turns.push(Turn::new(Who::Review, format!("auto-review ({level}): a reviewer reads the plan and the changes before you are asked")));
         self.ai_as(j, |a| a.ai_start(agent))
     }
 
@@ -244,13 +248,19 @@ impl App {
         let c = &mut self.ai.chats[i];
         let Some(f) = c.auto.held.take() else { return Task::none() };
         let note = match &end {
-            End::Approved(n) if !n.is_empty() => format!("\nThe reviewer: {n}"),
+            End::Approved(n) if !n.trim().is_empty() => format!("\nThe reviewer: {}", n.trim().replace('\n', " ")),
             _ => String::new(),
         };
         c.auto.end = Some(end);
         c.auto.answering = false;
+        // The word it handed over is its finish now, with what the review came to: told once,
+        // in the finish (the card shows it while it is asked; the chat keeps it after).
         let summary = c.auto.summary().unwrap_or_default();
-        c.turns.push(Turn::new(Who::Review, format!("{summary}{note}")));
+        let text = format!("{}\nReview: {summary}{note}", f.text());
+        match c.turns.iter().rposition(|t| t.who == Who::Handed) {
+            Some(k) => (c.turns[k].who, c.turns[k].text) = (Who::Done, text),
+            None => c.turns.push(Turn::new(Who::Done, text)),
+        }
         c.finished = Some(f);
         if i == self.ai.cur && self.ai.front {
             self.ai.accepting = true;
