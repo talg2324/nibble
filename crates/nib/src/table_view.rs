@@ -1,6 +1,7 @@
 //! The CSV table: a custom widget drawing a `Table` on the code font's monospace grid, with a
-//! fixed header row and row-number gutter. Like `EditorView` it is stateless about the data and
-//! only draws the visible rows; the App owns scroll position and sort order.
+//! fixed header row and row-number gutter, and scrollbars when the table doesn't fit. Like
+//! `EditorView` it is stateless about the data and only draws the visible rows; the App owns
+//! scroll position and sort order.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
@@ -18,14 +19,20 @@ use crate::theme::Theme;
 pub enum TableEvent {
     /// Positive = down / right, in rows and cells.
     Scroll { lines: f32, cols: f32 },
+    /// A scrollbar moved: the new first row and / or first cell.
+    ScrollTo { top: Option<usize>, left: Option<usize> },
     /// A header was clicked.
     Sort(usize),
-    /// Visible body rows.
-    Resized { rows: usize },
+    /// Visible body rows, and the body's width in whole cells.
+    Resized { rows: usize, cols: usize },
 }
 
 /// Cells of padding around a value (one each side) plus the separator.
 const GAP: usize = 3;
+/// Thickness of a scrollbar, in pixels.
+const BAR: f32 = 10.0;
+/// Shortest a scrollbar thumb gets, in pixels.
+const MIN_THUMB: f32 = 24.0;
 
 pub struct TableView<'a, Message> {
     table: &'a Table,
@@ -63,11 +70,124 @@ impl<'a, Message> TableView<'a, Message> {
         }
         None
     }
+
+    /// Where the body and the scrollbars go in `bounds`.
+    fn geometry(&self, bounds: Rectangle, cw: f32, lh: f32) -> Geometry {
+        let gutter = self.gutter_cols() as f32 * cw;
+        let total_rows = self.table.len();
+        let total_cells = total_cols(self.table);
+        let fit = |w: f32, h: f32| {
+            let rows = ((h / lh).floor() as usize).saturating_sub(1);
+            let cells = ((w - gutter).max(0.0) / cw).floor() as usize;
+            (rows, cells)
+        };
+        // Each bar takes room from the other direction, so a second pass settles it.
+        let (mut hbar, mut vbar) = (false, false);
+        for _ in 0..2 {
+            let (rows, cells) = fit(bounds.width - if vbar { BAR } else { 0.0 }, bounds.height - if hbar { BAR } else { 0.0 });
+            hbar = total_cells > cells;
+            vbar = total_rows > rows;
+        }
+        let w = bounds.width - if vbar { BAR } else { 0.0 };
+        let h = bounds.height - if hbar { BAR } else { 0.0 };
+        let (rows, cells) = fit(w, h);
+        let body = Rectangle { x: bounds.x + gutter, y: bounds.y, width: (w - gutter).max(0.0), height: h.max(0.0) };
+        let v = vbar.then(|| Bar {
+            rail: Rectangle { x: bounds.x + w, y: bounds.y + lh, width: BAR, height: (h - lh).max(0.0) },
+            total: total_rows,
+            visible: rows.max(1),
+            offset: self.top,
+        });
+        let hz = hbar.then(|| Bar {
+            rail: Rectangle { x: body.x, y: bounds.y + h, width: body.width, height: BAR },
+            total: total_cells,
+            visible: cells.max(1),
+            offset: self.left,
+        });
+        Geometry { body, rows: rows.max(1), cells, v, h: hz }
+    }
 }
 
 /// Total width of the table in cells.
 pub fn total_cols(table: &Table) -> usize {
     table.widths.iter().map(|w| w + GAP).sum()
+}
+
+struct Geometry {
+    /// Where the cells are drawn (right of the gutter, above the horizontal bar).
+    body: Rectangle,
+    rows: usize,
+    cells: usize,
+    v: Option<Bar>,
+    h: Option<Bar>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+/// One scrollbar: its rail, and the range it scrolls over (rows or cells).
+struct Bar {
+    rail: Rectangle,
+    total: usize,
+    visible: usize,
+    offset: usize,
+}
+
+impl Bar {
+    fn len(&self, axis: Axis) -> f32 {
+        match axis {
+            Axis::Vertical => self.rail.height,
+            Axis::Horizontal => self.rail.width,
+        }
+    }
+
+    fn start(&self, axis: Axis) -> f32 {
+        match axis {
+            Axis::Vertical => self.rail.y,
+            Axis::Horizontal => self.rail.x,
+        }
+    }
+
+    fn max_offset(&self) -> usize {
+        self.total.saturating_sub(self.visible)
+    }
+
+    /// The thumb's start and length along the rail, in pixels from the rail's start.
+    fn thumb_span(&self, axis: Axis) -> (f32, f32) {
+        let len = self.len(axis);
+        let thumb = (len * self.visible as f32 / self.total.max(1) as f32).max(MIN_THUMB).min(len);
+        let max = self.max_offset();
+        let at = if max == 0 { 0.0 } else { (len - thumb) * self.offset.min(max) as f32 / max as f32 };
+        (at, thumb)
+    }
+
+    fn thumb(&self, axis: Axis) -> Rectangle {
+        let (at, thumb) = self.thumb_span(axis);
+        match axis {
+            Axis::Vertical => Rectangle { y: self.rail.y + at, height: thumb, ..self.rail },
+            Axis::Horizontal => Rectangle { x: self.rail.x + at, width: thumb, ..self.rail },
+        }
+    }
+
+    /// The offset that puts the thumb's start at `pos` pixels from the rail's start.
+    fn offset_at(&self, axis: Axis, pos: f32) -> usize {
+        let (_, thumb) = self.thumb_span(axis);
+        let room = self.len(axis) - thumb;
+        if room <= 0.0 {
+            return 0;
+        }
+        ((pos / room).clamp(0.0, 1.0) * self.max_offset() as f32).round() as usize
+    }
+}
+
+fn along(axis: Axis, p: Point) -> f32 {
+    match axis {
+        Axis::Vertical => p.y,
+        Axis::Horizontal => p.x,
+    }
 }
 
 #[derive(Default)]
@@ -77,7 +197,11 @@ struct State {
     char_w: f32,
     line_h: f32,
     measured_for: Option<Typeface>,
-    last_rows: usize,
+    last_size: (usize, usize),
+    /// A thumb being dragged, and where on it (pixels from its start) it was grabbed.
+    drag: Option<(Axis, f32)>,
+    /// The scrollbar under the pointer.
+    hover: Option<Axis>,
 }
 
 /// `s` cut to `width` cells, with an ellipsis if anything was dropped.
@@ -145,22 +269,66 @@ where
         if st.char_w <= 0.0 {
             return;
         }
-        // One line is the header.
-        let rows = ((bounds.height / st.line_h).floor() as usize).saturating_sub(1).max(1);
-        if st.last_rows != rows {
-            st.last_rows = rows;
-            shell.publish((self.on_event)(TableEvent::Resized { rows }));
+        let g = self.geometry(bounds, st.char_w, st.line_h);
+        if st.last_size != (g.rows, g.cells) {
+            st.last_size = (g.rows, g.cells);
+            shell.publish((self.on_event)(TableEvent::Resized { rows: g.rows, cols: g.cells }));
         }
+        let bar = |axis: Axis| match axis {
+            Axis::Vertical => g.v.as_ref(),
+            Axis::Horizontal => g.h.as_ref(),
+        };
+        let scroll_to = |axis: Axis, offset: usize| match axis {
+            Axis::Vertical => TableEvent::ScrollTo { top: Some(offset), left: None },
+            Axis::Horizontal => TableEvent::ScrollTo { top: None, left: Some(offset) },
+        };
+        let bar_under = |p: Point| {
+            [Axis::Vertical, Axis::Horizontal].into_iter().find(|&a| bar(a).is_some_and(|b| b.rail.contains(p)))
+        };
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let Some(p) = cursor.position_over(bounds) else { return };
-                let body_x = bounds.x + self.gutter_cols() as f32 * st.char_w;
-                if p.y - bounds.y < st.line_h && p.x >= body_x {
-                    let cell = self.left + ((p.x - body_x) / st.char_w) as usize;
+                if let Some(axis) = bar_under(p) {
+                    let b = bar(axis).expect("bar under the pointer");
+                    let thumb = b.thumb(axis);
+                    let grab = along(axis, p) - along(axis, thumb.position());
+                    if thumb.contains(p) {
+                        st.drag = Some((axis, grab));
+                    } else {
+                        // A click on the rail moves a page toward it.
+                        let page = b.visible.saturating_sub(1).max(1);
+                        let offset = if grab < 0.0 { b.offset.saturating_sub(page) } else { b.offset + page };
+                        shell.publish((self.on_event)(scroll_to(axis, offset.min(b.max_offset()))));
+                    }
+                    shell.request_redraw();
+                } else if p.y - bounds.y < st.line_h && p.x >= g.body.x && p.x < g.body.x + g.body.width {
+                    let cell = self.left + ((p.x - g.body.x) / st.char_w) as usize;
                     if let Some(c) = self.column_at(cell) {
                         shell.publish((self.on_event)(TableEvent::Sort(c)));
                     }
                 }
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some((axis, grab)) = st.drag {
+                    if let Some(b) = bar(axis) {
+                        let offset = b.offset_at(axis, along(axis, *position) - b.start(axis) - grab);
+                        if offset != b.offset {
+                            shell.publish((self.on_event)(scroll_to(axis, offset)));
+                        }
+                    }
+                    shell.capture_event();
+                    return;
+                }
+                let hover = cursor.position_over(bounds).and_then(bar_under);
+                if hover != st.hover {
+                    st.hover = hover;
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if st.drag.is_some() => {
+                st.drag = None;
+                shell.request_redraw();
                 shell.capture_event();
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
@@ -190,6 +358,9 @@ where
     ) -> mouse::Interaction {
         let st = tree.state.downcast_ref::<State>();
         let b = layout.bounds();
+        if st.drag.is_some() || st.hover.is_some() {
+            return mouse::Interaction::default();
+        }
         match cursor.position_over(b) {
             Some(p) if p.y - b.y < st.line_h => mouse::Interaction::Pointer,
             _ => mouse::Interaction::default(),
@@ -232,10 +403,11 @@ where
             wrapping: text::Wrapping::None,
         };
 
+        let g = self.geometry(bounds, cw, lh);
         let gcols = self.gutter_cols();
-        let body_x = bounds.x + gcols as f32 * cw;
-        let body = Rectangle { x: body_x, width: (bounds.width - gcols as f32 * cw).max(0.0), ..bounds };
-        let rows = ((bounds.height / lh).ceil() as usize).saturating_sub(1);
+        let body = g.body;
+        let body_x = body.x;
+        let rows = ((body.height / lh).ceil() as usize).saturating_sub(1);
         let first = self.top.min(table.len().saturating_sub(1));
         let last = (first + rows).min(table.len());
 
@@ -285,7 +457,7 @@ where
 
                 // Separator after the column.
                 let sx = body_x + (x_cells + col_cells) as f32 * cw - cw / 2.0;
-                if let Some(r) = (Rectangle { x: sx, y: bounds.y, width: 1.0, height: bounds.height }).intersection(&body) {
+                if let Some(r) = (Rectangle { x: sx, y: bounds.y, width: 1.0, height: body.height }).intersection(&body) {
                     quad(renderer, r, th.divider);
                 }
             }
@@ -293,13 +465,34 @@ where
         }
 
         // Row numbers (the row's position in the file, so a sort doesn't hide where it came from).
+        let gutter = Rectangle { x: bounds.x, width: gcols as f32 * cw, ..body };
         for (row, i) in (first..last).enumerate() {
             let Some((n, _)) = table.row(i) else { break };
             let y = bounds.y + (row + 1) as f32 * lh;
             let num = format!("{:>w$}", n, w = gcols - 1);
-            renderer.fill_text(mk_text(num), Point::new(bounds.x, y), th.gutter, bounds);
+            renderer.fill_text(mk_text(num), Point::new(bounds.x, y), th.gutter, gutter);
         }
         quad(renderer, Rectangle { y: bounds.y + lh - 1.0, height: 1.0, ..bounds }, th.divider);
+
+        // Scrollbars, coloured like `theme::scrollbar`: faint rail, bright thumb that brightens on
+        // hover and turns accent-coloured while dragged.
+        let rounded = |r: &mut Renderer, rect: Rectangle, c: Color| {
+            let border = Border { radius: 3.0.into(), ..Border::default() };
+            r.fill_quad(Quad { bounds: rect, border, shadow: Shadow::default(), snap: true }, c);
+        };
+        for (axis, bar) in [(Axis::Vertical, &g.v), (Axis::Horizontal, &g.h)] {
+            let Some(bar) = bar else { continue };
+            let inset = |r: Rectangle| Rectangle { x: r.x + 2.0, y: r.y + 2.0, width: (r.width - 4.0).max(0.0), height: (r.height - 4.0).max(0.0) };
+            rounded(renderer, inset(bar.rail), th.foreground.scale_alpha(0.08));
+            let thumb = if st.drag.is_some_and(|(a, _)| a == axis) {
+                th.accent
+            } else if st.hover == Some(axis) {
+                th.foreground.scale_alpha(0.75)
+            } else {
+                th.foreground.scale_alpha(0.5)
+            };
+            rounded(renderer, inset(bar.thumb(axis)), thumb);
+        }
     }
 }
 
@@ -321,5 +514,19 @@ mod tests {
         assert_eq!(fit("abc", 3), "abc");
         assert_eq!(fit("abcdef", 4), "abc…");
         assert_eq!(fit("añb", 3), "añb");
+    }
+
+    #[test]
+    fn thumb_spans_the_rail_by_offset() {
+        let rail = Rectangle { x: 0.0, y: 0.0, width: 200.0, height: BAR };
+        let bar = |offset| Bar { rail, total: 400, visible: 100, offset };
+        let h = Axis::Horizontal;
+        assert_eq!(bar(0).thumb_span(h), (0.0, 50.0));
+        assert_eq!(bar(300).thumb_span(h), (150.0, 50.0));
+        assert_eq!(bar(150).thumb_span(h), (75.0, 50.0));
+        // Dragging the thumb's start to a position gives back the offset that put it there.
+        assert_eq!(bar(0).offset_at(h, 75.0), 150);
+        assert_eq!(bar(0).offset_at(h, 500.0), 300);
+        assert_eq!(bar(0).offset_at(h, -5.0), 0);
     }
 }

@@ -1127,8 +1127,18 @@ impl App {
     pub(super) fn on_table(&mut self, ev: TableEvent) -> Task<Message> {
         self.focus = Focus::Main;
         match ev {
-            TableEvent::Resized { rows } => self.rows = rows,
+            TableEvent::Resized { rows, cols } => {
+                self.rows = rows;
+                self.table_cols = cols;
+            }
             TableEvent::Scroll { lines, cols } => self.scroll_table(lines.round() as isize, cols.round() as isize),
+            TableEvent::ScrollTo { top, left } => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.top = top.unwrap_or(tab.top);
+                    tab.left = left.unwrap_or(tab.left);
+                }
+                self.scroll_table(0, 0);
+            }
             TableEvent::Sort(col) => {
                 if let Some(table) = self.tab_mut().and_then(|t| t.table.as_mut()) {
                     table.cycle_sort(col);
@@ -1143,7 +1153,7 @@ impl App {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let Some(table) = &tab.table else { return };
         let max_top = table.len().saturating_sub(rows);
-        let max_left = total_cols(table).saturating_sub(8);
+        let max_left = total_cols(table).saturating_sub(self.table_cols.max(1));
         tab.top = tab.top.saturating_add_signed(lines).min(max_top);
         tab.left = tab.left.saturating_add_signed(cols).min(max_left);
     }

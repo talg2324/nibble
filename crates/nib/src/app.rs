@@ -524,6 +524,8 @@ pub struct App {
     preview_tab: Option<u64>,
     rows: usize,
     cols: usize,
+    /// Whole cells across the CSV table's body (`TableEvent::Resized`).
+    table_cols: usize,
     root: String,
     label: String,
     /// What the daemon's git says about the project root (None until it answers).
@@ -671,6 +673,7 @@ impl App {
             preview_tab: None,
             rows: 40,
             cols: 120,
+            table_cols: 120,
             root: launch.root.clone(),
             label: launch.label.clone(),
             git: None,
@@ -3500,13 +3503,22 @@ mod tests {
         let mut a = app();
         let rows: String = (0..100).map(|i| format!("{i},x\n")).collect();
         open_text(&mut a, "big.csv", &format!("n,v\n{rows}"));
-        let _ = a.update(Message::Table(TableEvent::Resized { rows: 10 }));
+        let _ = a.update(Message::Table(TableEvent::Resized { rows: 10, cols: 3 }));
         tap(&mut a, "pagedown");
         assert_eq!(a.tab().unwrap().top, 9);
         let _ = a.update(Message::Table(TableEvent::Scroll { lines: 1000.0, cols: 1000.0 }));
-        assert_eq!(a.tab().unwrap().top, 90);
+        // `left` stops where the last 3 cells (all that fit) reach the right edge.
+        let max_left = crate::table_view::total_cols(a.tab().unwrap().table.as_ref().unwrap()) - 3;
+        assert_eq!((a.tab().unwrap().top, a.tab().unwrap().left), (90, max_left));
         let _ = a.update(Message::Table(TableEvent::Scroll { lines: -5000.0, cols: -5000.0 }));
         assert_eq!((a.tab().unwrap().top, a.tab().unwrap().left), (0, 0));
+        // The scrollbars set a position directly, also clamped.
+        let _ = a.update(Message::Table(TableEvent::ScrollTo { top: Some(50), left: None }));
+        assert_eq!((a.tab().unwrap().top, a.tab().unwrap().left), (50, 0));
+        let _ = a.update(Message::Table(TableEvent::ScrollTo { top: None, left: Some(99) }));
+        assert_eq!((a.tab().unwrap().top, a.tab().unwrap().left), (50, max_left));
+        let _ = a.update(Message::Table(TableEvent::ScrollTo { top: Some(500), left: None }));
+        assert_eq!(a.tab().unwrap().top, 90);
     }
 
     #[test]
