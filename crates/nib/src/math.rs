@@ -401,6 +401,7 @@ const DIAGRAM_EM: f32 = 14.0;
 fn diagram(code: &str) -> Option<Formula> {
     let (svg, width, height) = diagram_svg(&themed(code))?;
     let nodes = code_nodes(code, &svg);
+    let svg = outlined(&svg).unwrap_or(svg);
     Some(Formula {
         svg: svg::Handle::from_memory(svg.into_bytes()),
         width: width / DIAGRAM_EM,
@@ -568,6 +569,33 @@ fn diagram_svg(code: &str) -> Option<(String, f32, f32)> {
     let backing = format!("<rect x=\"{}\" y=\"{}\" width=\"{width}\" height=\"{height}\" fill=\"white\"/>", view[0], view[1]);
     svg.replace_range(..=root, &format!("{sized}>{backing}"));
     Some((svg, width, height))
+}
+
+/// The system's fonts, less macOS's `.LastResort`.
+static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+    let mut fonts = usvg::fontdb::Database::new();
+    fonts.load_system_fonts();
+    let last: Vec<_> = fonts.faces().filter(|f| f.families.iter().any(|(n, _)| last_resort(n))).map(|f| f.id).collect();
+    for id in last {
+        fonts.remove_face(id);
+    }
+    Arc::new(fonts)
+});
+
+fn last_resort(family: &str) -> bool {
+    family.trim_start_matches('.') == "LastResort"
+}
+
+/// `svg` with its text drawn as outlines (and emoji as pictures), in [`FONTS`]. Left as text,
+/// Iced draws it with all the system's fonts: usvg shapes a line in its font and, missing a
+/// character there (an emoji in Helvetica), takes the first font with that character, and if that
+/// font has the whole line, draws the whole line in it. On macOS that's `LastResort`, whose
+/// glyphs are boxes, so a label with an emoji came out a row of boxes. Iced loads its own fonts,
+/// so nib can't leave that one out there.
+fn outlined(svg: &str) -> Option<String> {
+    let opts = usvg::Options { fontdb: FONTS.clone(), ..Default::default() };
+    let tree = usvg::Tree::from_str(svg, &opts).ok()?;
+    Some(tree.to_string(&usvg::WriteOptions::default()))
 }
 
 /// The value of attribute `name` in an XML tag.
@@ -912,6 +940,19 @@ mod tests {
         fonts.load_system_fonts();
         let opts = usvg::Options { fontdb: Arc::new(fonts), ..Default::default() };
         assert!(svg.contains("<text") && !svg.contains("<foreignObject"), "labels must be SVG text");
+        assert!(usvg::Tree::from_str(&svg, &opts).is_ok());
+    }
+
+    #[test]
+    fn emoji_labels_keep_their_letters() {
+        assert!(FONTS.faces().all(|f| f.families.iter().all(|(n, _)| !last_resort(n))));
+        let code = "sequenceDiagram\n    A->>U: 🟣 card<br/>card turns 🟢 ✅ Finished\n    A->>U: x 👍🏽 and 1️⃣\n";
+        let svg = outlined(&diagram_svg(code).unwrap().0).unwrap();
+        assert!(!svg.contains("<text"), "text drawn as outlines");
+        // Drawn by Iced, with all the system's fonts: no text left to fall back on `.LastResort`.
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_system_fonts();
+        let opts = usvg::Options { fontdb: Arc::new(fonts), ..Default::default() };
         assert!(usvg::Tree::from_str(&svg, &opts).is_ok());
     }
 
