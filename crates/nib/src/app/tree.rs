@@ -134,6 +134,10 @@ pub enum Act {
     Root,
     /// Make the root's parent the root.
     RootUp,
+    /// Show it in the system's file manager (Finder, Explorer).
+    Reveal,
+    /// Open it with what the system opens its kind with (a browser for HTML).
+    Browser,
 }
 
 #[derive(Debug, Clone)]
@@ -924,6 +928,28 @@ impl App {
                 let abs = format!("{}/{rel}", self.root.trim_end_matches('/'));
                 return self.change_root(abs);
             }
+            Act::Reveal | Act::Browser => {
+                if let nib_editor::Target::Ssh { ssh, .. } = &self.launch.target {
+                    return self.flash_info(format!("the files are on {}, not this machine", ssh.display()));
+                }
+                let Some(e) = self.tree.cursor_entry() else { return Task::none() };
+                if e.gone {
+                    return self.flash_info(format!("{} is not on disk", e.name()));
+                }
+                if act == Act::Browser && (e.dir || browser_kind(&e.path).is_none()) {
+                    return self.flash_info("only HTML, SVG and PDF files open outside nib");
+                }
+                let path = self.tree_abs(&e.path);
+                let wsl = match &self.launch.target {
+                    nib_editor::Target::Wsl { distro, .. } => Some(distro.clone()),
+                    _ => None,
+                };
+                if act == Act::Reveal {
+                    super::viewers::reveal_external(path, wsl);
+                } else {
+                    super::viewers::open_file_external(path, wsl);
+                }
+            }
             Act::RootUp => {
                 let up = match self.root.trim_end_matches('/').rsplit_once('/') {
                     Some(("", _)) => "/".to_owned(),
@@ -1113,6 +1139,8 @@ impl App {
             Key::F(2) | Key::Char('r') => return self.tree_act(Act::Rename),
             Key::Char('n') => return self.tree_act(if chord.shift { Act::NewFolder } else { Act::NewFile }),
             Key::Char('d') | Key::Delete => return self.tree_act(Act::Delete),
+            Key::Char('e') => return self.tree_act(Act::Reveal),
+            Key::Char('b') => return self.tree_act(Act::Browser),
             Key::Esc if !self.tree.selected.is_empty() => self.tree.selected.clear(),
             Key::Esc if !self.tabs.is_empty() => self.focus = Focus::Main,
             _ => {
@@ -1316,7 +1344,7 @@ impl App {
         let top = t.top.min(rows.len().saturating_sub(1));
         let mut list = column![];
         if t.menu == Some(Menu::New) {
-            list = list.push(self.tree_menu(&[Act::NewFile, Act::NewFolder], false));
+            list = list.push(self.tree_menu(&[Act::NewFile, Act::NewFolder], false, ""));
         }
         if !t.loaded {
             list = list.push(container(small("reading the project…".into(), dim)).padding([6, 10]));
@@ -1330,12 +1358,23 @@ impl App {
                     list = list.push(self.tree_row(e, faded, cur, focused));
                     if t.menu.as_ref() == Some(&Menu::Row(e.path.clone())) {
                         let many = t.selected.len() > 1;
-                        let acts: &[Act] = if many {
-                            &[Act::Stage, Act::Delete]
+                        let acts: Vec<Act> = if many {
+                            vec![Act::Stage, Act::Delete]
                         } else {
-                            &[Act::Open, Act::Rename, Act::NewFile, Act::NewFolder, Act::Stage, Act::Delete, Act::Root, Act::RootUp]
+                            // Finder / Explorer / a browser only for files on this machine (or its WSL).
+                            let here = !matches!(self.launch.target, nib_editor::Target::Ssh { .. }) && !e.gone;
+                            let mut acts = vec![Act::Open];
+                            if here {
+                                acts.push(Act::Reveal);
+                                if !e.dir && browser_kind(&e.path).is_some() {
+                                    acts.push(Act::Browser);
+                                }
+                            }
+                            acts.extend([Act::Rename, Act::NewFile, Act::NewFolder, Act::Stage, Act::Delete, Act::Root, Act::RootUp]);
+                            acts
                         };
-                        list = list.push(self.tree_menu(acts, many));
+                        let browser = browser_kind(&e.path).unwrap_or_default();
+                        list = list.push(self.tree_menu(&acts, many, browser));
                     }
                 }
                 Row::Stub { parent, count } => {
@@ -1556,7 +1595,8 @@ impl App {
     }
 
     /// The actions of a right click (or of the "new" button), listed under the row.
-    fn tree_menu<'a>(&self, acts: &[Act], many: bool) -> Element<'a, Message> {
+    /// `browser`: the label of `Act::Browser` for this file.
+    fn tree_menu<'a>(&self, acts: &[Act], many: bool, browser: &'static str) -> Element<'a, Message> {
         let th = &self.theme;
         let (fg, dim, sel_bg, divider) = (th.foreground, th.dim, th.selection, th.divider);
         let n = self.tree.selected.len();
@@ -1572,6 +1612,8 @@ impl App {
                 Act::FoldAll => ("Fold all", "z"),
                 Act::Root => ("Open as root", "o"),
                 Act::RootUp => ("Root: up a folder", "-"),
+                Act::Reveal => (reveal_label(&self.launch.target), "e"),
+                Act::Browser => (browser, "b"),
             };
             let label = if many && matches!(act, Act::Stage | Act::Delete) { format!("{label} {n}") } else { label.to_string() };
             button(row![text(label).size(12).color(fg), space::horizontal(), text(key).size(11).color(dim)].align_y(Alignment::Center))
@@ -1596,6 +1638,28 @@ impl App {
     }
 }
 
+/// What "open outside nib" is called for this file: `None` for kinds it is not offered for.
+/// A PDF goes to the system's PDF reader, which is not always a browser.
+fn browser_kind(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" | "svg" => Some("Open in browser"),
+        "pdf" => Some("Open in default app"),
+        _ => None,
+    }
+}
+
+/// The file manager the daemon's files are shown in, by name.
+fn reveal_label(target: &nib_editor::Target) -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(windows) || matches!(target, nib_editor::Target::Wsl { .. }) || crate::clipboard::is_wsl() {
+        "Show in Explorer"
+    } else {
+        "Show in file manager"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,6 +1671,15 @@ mod tests {
     fn change(code: &str, path: &str) -> GitChange {
         GitChange { path: path.into(), code: code.into(), staged: !code.starts_with([' ', '?']) }
     }
+    #[test]
+    fn only_pages_and_pdfs_open_outside_nib() {
+        assert_eq!(browser_kind("docs/index.HTML"), Some("Open in browser"));
+        assert_eq!(browser_kind("logo.svg"), Some("Open in browser"));
+        assert_eq!(browser_kind("paper.pdf"), Some("Open in default app"));
+        assert_eq!(browser_kind("src/main.rs"), None);
+        assert_eq!(browser_kind("Makefile"), None);
+    }
+
     fn snapshot() -> TreeSnapshot {
         TreeSnapshot {
             stamp: 1,

@@ -805,6 +805,133 @@ fn launch(url: &str) -> Result<(), String> {
     }
 }
 
+/// Show the daemon's `path` (a file or a folder) selected in the system's file manager: Finder,
+/// Explorer, or the Linux desktop's. `wsl`: the daemon runs in this WSL distro and nib on
+/// Windows. Off the UI thread; a failure is said in the window's message line.
+pub(super) fn reveal_external(path: String, wsl: Option<String>) {
+    std::thread::spawn(move || {
+        if let Err(e) = reveal(&path, wsl.as_deref()) {
+            crate::control::log("warn", &format!("showing {path}: {e}"));
+            crate::forward::note(format!("could not show {path}: {e}"), true);
+        }
+    });
+}
+
+/// Open the daemon's file `path` with what the system opens its kind with (a browser for HTML).
+/// `wsl` as in [`reveal_external`].
+pub(super) fn open_file_external(path: String, wsl: Option<String>) {
+    if let Some(distro) = wsl {
+        return open_external(&wsl_unc(&distro, &path));
+    }
+    if !crate::clipboard::is_wsl() {
+        return open_external(&path);
+    }
+    // Linux nib under WSLg: xdg-open is often missing; Windows opens it.
+    std::thread::spawn(move || {
+        if let Err(e) = windows_path_in_wsl(&path).and_then(|p| explorer(&p)) {
+            crate::control::log("warn", &format!("opening {path}: {e}"));
+            crate::forward::note(format!("could not open {path}: {e}"), true);
+        }
+    });
+}
+
+fn reveal(path: &str, wsl: Option<&str>) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return run("open", &["-R", path]);
+    }
+    if cfg!(windows) {
+        let win = match wsl {
+            Some(distro) => wsl_unc(distro, path),
+            None => path.replace('/', "\\"),
+        };
+        return explorer_select(&win);
+    }
+    if crate::clipboard::is_wsl() {
+        return explorer_select(&windows_path_in_wsl(path)?);
+    }
+    // A Linux desktop: the file managers' common D-Bus call selects the item; without one,
+    // open its folder.
+    let shown = run(
+        "dbus-send",
+        &[
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("array:string:{}", file_uri(path)),
+            "string:",
+        ],
+    );
+    if shown.is_ok() {
+        return Ok(());
+    }
+    let parent = Path::new(path).parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty()).unwrap_or("/");
+    run("xdg-open", &[parent])
+}
+
+fn run(program: &str, args: &[&str]) -> Result<(), String> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{program} failed ({status})")) }
+}
+
+/// `explorer.exe /select,"<win>"`. Explorer's own quoting: the path quoted after the comma.
+fn explorer_select(win: &str) -> Result<(), String> {
+    let mut c = std::process::Command::new("explorer.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(format!("/select,\"{win}\""));
+    }
+    #[cfg(not(windows))]
+    c.arg(format!("/select,{win}"));
+    spawn_explorer(c)
+}
+
+fn explorer(win: &str) -> Result<(), String> {
+    let mut c = std::process::Command::new("explorer.exe");
+    c.arg(win);
+    spawn_explorer(c)
+}
+
+/// Explorer exits 1 even when it did what was asked: only failing to start it is an error.
+fn spawn_explorer(mut c: std::process::Command) -> Result<(), String> {
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.status().map(drop).map_err(|e| format!("explorer.exe: {e}"))
+}
+
+/// Windows' name for a path of the WSL distro nib runs in (`wslpath -w`).
+fn windows_path_in_wsl(path: &str) -> Result<String, String> {
+    let out = std::process::Command::new("wslpath").args(["-w", path]).output().map_err(|e| format!("wslpath: {e}"))?;
+    let win = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !win.is_empty() { Ok(win) } else { Err(format!("wslpath -w failed ({})", out.status)) }
+}
+
+/// Windows' name for `path` inside WSL distro `distro`: `\\wsl.localhost\<distro>\…`.
+fn wsl_unc(distro: &str, path: &str) -> String {
+    format!(r"\\wsl.localhost\{distro}{}", path.replace('/', "\\"))
+}
+
+/// `file://` URL of an absolute path, its bytes outside the unreserved set percent-encoded.
+fn file_uri(path: &str) -> String {
+    let mut s = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
 impl App {
     /// Open `path` from the daemon, or switch to its tab if it is already open.
     pub(super) fn open_path(&mut self, path: String, new_tab: bool) -> Task<Message> {
@@ -1426,6 +1553,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_as_windows_and_file_managers_name_them() {
+        assert_eq!(wsl_unc("Ubuntu", "/home/ada/tidepool/a b.md"), r"\\wsl.localhost\Ubuntu\home\ada\tidepool\a b.md");
+        assert_eq!(file_uri("/home/ada/tidepool/a b#1.md"), "file:///home/ada/tidepool/a%20b%231.md");
+        assert_eq!(file_uri("/home/ada/é"), "file:///home/ada/%C3%A9");
+    }
 
     #[test]
     fn only_the_blocks_near_the_scroll_window_are_built() {
