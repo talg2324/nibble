@@ -2101,7 +2101,8 @@ impl App {
                     } else {
                         let mut pics = row![].spacing(6);
                         for p in &t.pictures {
-                            pics = pics.push(iced::widget::image(p.clone()).height(Length::Fixed(USER_PICTURE)).content_fit(iced::ContentFit::Contain));
+                            let pic = iced::widget::image(p.clone()).height(Length::Fixed(USER_PICTURE)).content_fit(iced::ContentFit::Contain);
+                            pics = pics.push(mouse_area(pic).on_press(Message::Ai(Msg::OpenPicture(p.clone()))).interaction(iced::mouse::Interaction::Pointer));
                         }
                         let mut c = column![pics.wrap()].spacing(6);
                         if !t.text.is_empty() {

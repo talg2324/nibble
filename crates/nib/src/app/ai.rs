@@ -1125,6 +1125,9 @@ pub enum Msg {
     ReviewShow,
     /// A picture in a reply was clicked: open it in a tab (URL as written).
     OpenImage(String),
+    /// A picture in one of the user's own messages (pasted, dropped, or sent from the Claude
+    /// app) was clicked: it has no file, so its bytes open in a tab of their own.
+    OpenPicture(iced::widget::image::Handle),
     /// A mailbox message was clicked: show it in full, or clip it again (its number, see `mail_count`).
     MailOpen(u64),
     /// The copy button of turn `i` of the shown agent: its text to the clipboard (a reply as
@@ -1545,6 +1548,7 @@ impl App {
                     return self.open_path(path, true);
                 }
             }
+            Msg::OpenPicture(handle) => return self.open_picture(&handle),
             Msg::NewChat => {
                 self.focus = Focus::Ai;
                 self.ai.queued = None;
@@ -2686,6 +2690,28 @@ impl App {
     /// agents run.
     fn ai_base(&self) -> std::path::PathBuf {
         std::path::Path::new(&self.root).join("_")
+    }
+
+    /// A picture of the user's own message, in a new read-only tab. It is `local` (no file on
+    /// the daemon: not watched, blamed or reopened) and named `picture N.png`.
+    fn open_picture(&mut self, handle: &iced::widget::image::Handle) -> Task<Message> {
+        let iced::widget::image::Handle::Bytes(_, bytes) = handle else { return Task::none() };
+        let data = bytes.to_vec();
+        // One more than the highest picture tab open, so two never share a name.
+        let n = self
+            .tabs
+            .iter()
+            .filter(|t| t.local)
+            .filter_map(|t| t.doc.path.as_ref()?.to_str()?.strip_prefix("picture ")?.strip_suffix(".png")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let name = format!("picture {n}.png");
+        let task = self.open_image(name, data, true);
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.local = true;
+        }
+        task
     }
 
     /// Asks the daemon for the pictures the shown chat's last reply refers to that it hasn't yet.
@@ -4744,6 +4770,24 @@ mod tests {
         a.ai.images.push(Pic { png: vec![1, 2, 3], width: 1, height: 1 });
         say(&mut a, "and this one");
         assert_eq!(a.ai.turns.iter().rev().find(|t| t.who == Who::User).map(|t| (t.pictures.len(), t.elsewhere)), Some((1, false)));
+    }
+
+    /// A picture in the user's own message, clicked: its bytes open in a tab of their own, one
+    /// per click, with no file on the daemon behind it.
+    #[test]
+    fn a_picture_of_the_users_message_opens_in_a_tab() {
+        let mut a = chatting();
+        a.ai.images.push(Pic { png: vec![1, 2, 3], width: 1, height: 1 });
+        say(&mut a, "look");
+        let pic = a.ai.turns.iter().rev().find(|t| t.who == Who::User).unwrap().pictures[0].clone();
+        let tabs = a.tabs.len();
+        for n in 1..=2 {
+            let _ = a.update(Message::Ai(Msg::OpenPicture(pic.clone())));
+            assert_eq!(a.tabs.len(), tabs + n);
+            let t = &a.tabs[a.active];
+            assert!(t.local && t.media.is_some() && t.doc.read_only);
+            assert_eq!(t.doc.path.as_deref(), Some(std::path::Path::new(&format!("picture {n}.png"))));
+        }
     }
 
     /// Turned on before the agent's session is up: it goes out once it is.
