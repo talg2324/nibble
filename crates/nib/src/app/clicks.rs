@@ -1,5 +1,7 @@
 //! Double clicks on the rows of a list. Everywhere in nib a double click on a row does what
 //! Enter does on it: the first click is the arrow keys (it picks the row), the second is Enter.
+//! One exception: on a file in the file tree the second click keeps the file open but leaves the
+//! keyboard in the tree, so the arrow keys go on browsing.
 
 use std::time::{Duration, Instant};
 

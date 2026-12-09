@@ -1160,6 +1160,19 @@ impl App {
             crate::timing::report("rpc", &name, t0.elapsed(), nib_proto::timing::SLOW_RPC);
         }
         let Some(p) = self.pending.remove(&id) else { return Task::none() };
+        // A file kept by a double click in the tree: it opens in its own tab even if the cursor
+        // has moved on since; then the keyboard, and the tab in front, stay as they are.
+        if let Pending::Open { peek: true, new_tab: true, path, .. } = &p {
+            if !self.tree_peek_current(path) {
+                let (focus, active, had_tabs) = (self.focus, self.active, !self.tabs.is_empty());
+                let out = self.on_pending(p, result);
+                self.focus = focus;
+                if had_tabs {
+                    self.active = active.min(self.tabs.len().saturating_sub(1));
+                }
+                return out;
+            }
+        }
         if let Pending::Open { peek: true, path, .. } = &p {
             if !self.tree_peek_current(path) {
                 return Task::none();
@@ -3526,6 +3539,17 @@ mod tests {
         open_text(&mut a, "d.csv", "a,b\n1,2\n");
         let _ = a.update(Message::Control(Command::FontBigger));
         assert!(a.preview_zoom > z && a.face.size == size + 1.0);
+    }
+
+    #[test]
+    fn a_table_laying_itself_out_leaves_the_keyboard_where_it_is() {
+        let mut a = app();
+        open_text(&mut a, "d.csv", "a,b\n1,2\n");
+        a.focus = Focus::Tree;
+        let _ = a.update(Message::Table(TableEvent::Resized { rows: 10, cols: 3 }));
+        assert_eq!(a.focus, Focus::Tree, "showing a CSV in passing does not take the keyboard");
+        let _ = a.update(Message::Table(TableEvent::Scroll { lines: 1.0, cols: 0.0 }));
+        assert_eq!(a.focus, Focus::Main, "scrolling it does");
     }
 
     #[test]

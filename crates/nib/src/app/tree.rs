@@ -1164,6 +1164,25 @@ impl App {
         }
     }
 
+    /// A double click on file `rel`: keep it in a tab of its own (browsing on does not replace
+    /// it), with the keyboard left in the tree. A read for it already on its way (the first
+    /// click's) is made to keep it rather than asked again.
+    fn tree_keep(&mut self, rel: String) -> Task<Message> {
+        let abs = self.tree_abs(&rel);
+        self.tree.peek = Some(abs.clone());
+        let on_its_way = self.pending.values_mut().find_map(|p| match p {
+            Pending::Open { path, new_tab, .. } if *path == abs => Some(new_tab),
+            _ => None,
+        });
+        if let Some(new_tab) = on_its_way {
+            *new_tab = true;
+            return Task::none();
+        }
+        let out = self.keep_path(abs);
+        self.tree_follow();
+        out
+    }
+
     /// `path` is still the file the tree's cursor is on, and the keyboard is still in the tree.
     pub(super) fn tree_peek_current(&self, path: &str) -> bool {
         self.focus == Focus::Tree && self.tree.peek.as_deref() == Some(path)
@@ -1231,13 +1250,22 @@ impl App {
                     t.cur = at;
                     t.anchor = at;
                 } else {
-                    // One click is the arrow keys; the second is Enter.
+                    // One click is the arrow keys (a file shows in passing). The second keeps a
+                    // file in a tab of its own, the keyboard still in the tree so the arrows go
+                    // on browsing; on a folder it is Enter.
                     let double = t.clicks.press(path);
                     t.selected.clear();
                     t.cur = at;
                     t.anchor = at;
-                    if double {
-                        return self.tree_open(false);
+                    let file = self.tree.cursor_entry().filter(|e| !e.dir && !e.gone).map(|e| e.path.clone());
+                    match (double, file) {
+                        (true, Some(file)) => return self.tree_keep(file),
+                        (true, None) => return self.tree_open(false),
+                        (false, _) => {
+                            let peek = self.tree_peek_later();
+                            self.tree_follow();
+                            return Task::batch([peek, self.tree_fetch_unfolded()]);
+                        }
                     }
                 }
             }
@@ -1812,6 +1840,82 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_file_shows_it_and_a_double_click_keeps_it_with_the_keyboard_in_the_tree() {
+        let mut a = app();
+        let file = |a: &mut App, p: &str| {
+            let id = sent(a, |q| matches!(q, Pending::Open { path, .. } if path == p));
+            let result = Ok(Response::File { path: p.into(), data: b"x".to_vec(), mtime_ns: 1 });
+            let _ = a.on_server(ServerMsg::Response { id, result });
+        };
+        let opens = |a: &App| a.pending.values().filter(|p| matches!(p, Pending::Open { .. })).count();
+        let click = |a: &mut App, p: &str| {
+            let _ = a.update(Message::Tree(Msg::Click(p.into())));
+        };
+        a.focus = Focus::Main;
+
+        // One click: the cursor goes there and, once it settles, the file shows in passing.
+        click(&mut a, "README.md");
+        assert_eq!((cursor(&a), a.focus, a.tree.peek.as_deref()), ("README.md".into(), Focus::Tree, Some("/tmp/README.md")));
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/README.md".into())));
+        file(&mut a, "/tmp/README.md");
+        assert_eq!((a.tabs.len(), a.focus), (1, Focus::Tree));
+        assert!(a.tabs[0].is_transient());
+
+        // A second click on it keeps it: no longer the tab files in passing replace.
+        a.tree.clicks = Default::default();
+        click(&mut a, "README.md");
+        click(&mut a, "README.md");
+        assert_eq!((a.tabs.len(), a.focus, opens(&a)), (1, Focus::Tree, 0));
+        assert!(!a.tabs[0].is_transient());
+
+        // The arrows go on browsing, in a tab of their own.
+        a.tree.go_to("src");
+        key(&mut a, "right");
+        key(&mut a, "j");
+        key(&mut a, "j");
+        assert_eq!(cursor(&a), "src/lib.rs");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/lib.rs".into())));
+        file(&mut a, "/tmp/src/lib.rs");
+        assert_eq!((a.tabs.len(), a.active, a.focus), (2, 1, Focus::Tree));
+        assert!(a.tabs[1].is_transient() && !a.tabs[0].is_transient());
+
+        // A double click quicker than the settle: one read, which opens the file to keep.
+        click(&mut a, "src/main.rs");
+        click(&mut a, "src/main.rs");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/main.rs".into())));
+        assert_eq!(opens(&a), 1, "the settle after the first click does not read it again");
+        file(&mut a, "/tmp/src/main.rs");
+        assert_eq!((a.tabs.len(), a.focus), (3, Focus::Tree));
+        assert!(!a.tab().unwrap().is_transient());
+        assert_eq!(a.tab().unwrap().doc.path.as_deref(), Some(std::path::Path::new("/tmp/src/main.rs")));
+    }
+
+    #[test]
+    fn a_kept_file_opens_even_when_the_cursor_moved_on_before_it_arrived() {
+        let mut a = app();
+        let file = |a: &mut App, p: &str| {
+            let id = sent(a, |q| matches!(q, Pending::Open { path, .. } if path == p));
+            let result = Ok(Response::File { path: p.into(), data: b"x".to_vec(), mtime_ns: 1 });
+            let _ = a.on_server(ServerMsg::Response { id, result });
+        };
+        a.tree.go_to("src");
+        key(&mut a, "right");
+        for _ in 0..2 {
+            let _ = a.update(Message::Tree(Msg::Click("src/lib.rs".into())));
+        }
+        // Moved on before the read came back (a slow link); the next file shows first.
+        key(&mut a, "j");
+        assert_eq!(cursor(&a), "src/main.rs");
+        let _ = a.update(Message::Tree(Msg::Peek("/tmp/src/main.rs".into())));
+        file(&mut a, "/tmp/src/main.rs");
+        file(&mut a, "/tmp/src/lib.rs");
+        assert_eq!((a.tabs.len(), a.focus), (2, Focus::Tree), "the kept file opened anyway");
+        let kept = a.tabs.iter().find(|t| t.doc.path.as_deref() == Some(std::path::Path::new("/tmp/src/lib.rs"))).unwrap();
+        assert!(!kept.is_transient());
+        assert_eq!(a.tab().unwrap().doc.path.as_deref(), Some(std::path::Path::new("/tmp/src/main.rs")), "the file under the cursor stays in front");
+    }
+
+    #[test]
     fn lenses_keep_the_top_level_and_fold_the_rest() {
         let mut a = app();
         // Files: folders first, case-insensitive, all folded.
@@ -1883,13 +1987,14 @@ mod tests {
         assert_eq!(a.tree.selected.len(), 1);
         let _ = a.update(Message::Mods(iced::keyboard::Modifiers::default()));
 
-        // A single click only moves the cursor; the second one opens.
+        // A single click moves the cursor (and shows the file once it settles); the second one
+        // opens it, the keyboard staying in the tree.
         let _ = a.update(Message::Tree(Msg::Click("src/main.rs".into())));
         assert_eq!((cursor(&a), a.focus), ("src/main.rs".into(), Focus::Tree));
         assert!(!a.pending.values().any(|p| matches!(p, Pending::Open { .. })));
         let _ = a.update(Message::Tree(Msg::Click("src/main.rs".into())));
-        assert!(a.pending.values().any(|p| matches!(p, Pending::Open { path, .. } if path == "/tmp/src/main.rs")));
-        assert_eq!(a.focus, Focus::Main);
+        assert!(a.pending.values().any(|p| matches!(p, Pending::Open { path, new_tab: true, .. } if path == "/tmp/src/main.rs")));
+        assert_eq!(a.focus, Focus::Tree);
 
         // m jumps to the Git panel's commit box; what is typed there is the message, not lens keys.
         a.git = Some(GitInfo::Repo(nib_proto::GitRepo { name: "p".into(), branch: None, user_name: None, user_email: None, last_commit: None }));

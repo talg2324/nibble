@@ -947,7 +947,18 @@ impl App {
     /// Show `path` in passing for the file tree's cursor: in the one slot for files opened in
     /// passing (so browsing never piles up tabs), with the keyboard left in the tree.
     pub(super) fn peek_path(&mut self, path: String) -> Task<Message> {
+        // Already on its way (a double click asked to keep it): that answer shows it.
+        if self.pending.values().any(|p| matches!(p, Pending::Open { path: q, .. } if *q == path)) {
+            return Task::none();
+        }
         let out = self.open_path_with(path, false, None, true);
+        self.focus = Focus::Tree;
+        out
+    }
+
+    /// The file tree's double click: `path` in a tab of its own, the keyboard left in the tree.
+    pub(super) fn keep_path(&mut self, path: String) -> Task<Message> {
+        let out = self.open_path_with(path, true, None, true);
         self.focus = Focus::Tree;
         out
     }
@@ -1334,7 +1345,11 @@ impl App {
     }
 
     pub(super) fn on_table(&mut self, ev: TableEvent) -> Task<Message> {
-        self.focus = Focus::Main;
+        // What the user does to the table gives it the keyboard; its layout reporting its size
+        // (as it does when the file tree shows a CSV in passing) does not.
+        if !matches!(ev, TableEvent::Resized { .. }) {
+            self.focus = Focus::Main;
+        }
         match ev {
             TableEvent::Resized { rows, cols } => {
                 self.rows = rows;
