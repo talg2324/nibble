@@ -552,6 +552,12 @@ impl App {
                     "rendered": t.rendered,
                 "web": t.web,
                     "pdf": t.media.as_ref().and_then(Media::pdf).map(crate::pdf::PdfView::state_json),
+                    "image": t.media.as_ref().and_then(Media::look).map(|l| json!({
+                        "zoom": l.scale(),
+                        "fit": l.zoom.is_none(),
+                        "tool": l.tool.name(),
+                        "center": [l.center.0, l.center.1],
+                    })),
                     "review": App::review_json(t),
                     "compile": t.out.as_ref().map(|o| json!({
                         "pdf": o.pdf,

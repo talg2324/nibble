@@ -35,7 +35,7 @@ pub use web::Msg as WebMsg;
 
 use crate::editor_view::{Typeface, ViewEvent};
 use crate::icons::{hex, Icons};
-use crate::media::{Decoded, Kind, Media};
+use crate::media::{Decoded, Kind, Media, Tool};
 use crate::table::Table;
 use crate::table_view::TableEvent;
 use crate::terminal_view::{key_bytes, TermEvent, TerminalView};
@@ -96,6 +96,8 @@ pub enum Message {
     MediaPinned(u64, usize, Result<iced_runtime::image::Allocation, iced_runtime::image::Error>),
     /// The image was clicked: play / pause an animation.
     MediaClick,
+    /// The mouse zoomed or panned the image, or clicked it.
+    Image(crate::media::ImageEvent),
     Pdf(crate::pdf::Msg),
     /// A Word / PDF document's comments and changes (`review.rs`).
     Review(review::Msg),
@@ -1032,6 +1034,7 @@ impl App {
             }
             Message::Pdf(m) => self.on_pdf(m),
             Message::Review(m) => self.on_review(m),
+            Message::Image(ev) => self.on_image(ev),
             Message::MediaClick => {
                 self.focus = Focus::Main;
                 if let Some(m) = self.tab_mut().and_then(|t| t.media.as_mut()) {
@@ -1873,6 +1876,11 @@ impl App {
                 return t;
             }
         }
+        if self.focus == Focus::Main && self.image_shown() {
+            if let Some(t) = self.image_key(chord) {
+                return t;
+            }
+        }
         let cmd = self.keymap.lookup(&chord);
         // Anything else in between calls the confirmation off.
         if let Some((what, _)) = self.armed {
@@ -2018,6 +2026,14 @@ impl App {
             }
             CloseTab => return self.close_focused(),
             ReopenClosedTab => return self.reopen_closed_tab(),
+            ImageHand | ImagePointer => {
+                let tool = if c == ImageHand { Tool::Hand } else { Tool::Pointer };
+                return self.set_image_tool(tool);
+            }
+            FontBigger | FontSmaller if self.image_shown() && self.focus == Focus::Main => {
+                return self.zoom_image(if c == FontBigger { 1 } else { -1 });
+            }
+            FontReset if self.image_shown() && self.focus == Focus::Main => return self.fit_image(),
             FontBigger | FontSmaller | FontReset | TogglePreview if self.pdf_active() => {
                 return self.pdf_command(c).unwrap_or_else(Task::none);
             }
@@ -3623,15 +3639,33 @@ mod tests {
         assert!(matches!(tab.media, Some(Media::Loading)) && tab.doc.read_only);
         let id = tab.id;
         let _ = a.update(Message::MediaDecoded(id, crate::media::decode(&data).map(Arc::new)));
-        assert_eq!(a.passive_status().unwrap(), format!("3×2 · PNG · {} B", data.len()));
+        assert_eq!(a.passive_status().unwrap(), format!("3×2 · PNG · {} B · 100% (fit) · pointer", data.len()));
         // Keys never edit it, and it can't be saved over.
         type_str(&mut a, "abc ");
         assert_eq!(a.doc().unwrap().text.len_chars(), 0);
         assert_eq!(a.tabs.len(), 2);
+        // H / V pick the tool; Mod+= / Mod+- zoom; Mod+0 fits again.
+        let look = |a: &App| a.tab().unwrap().media.as_ref().unwrap().look().map(|l| (l.tool, l.scale(), l.zoom.is_none())).unwrap();
+        type_str(&mut a, "h");
+        assert_eq!(look(&a).0, crate::media::Tool::Hand);
+        down(&mut a, "mod+=");
+        down(&mut a, "mod+=");
+        assert!((look(&a).1 - 1.5625).abs() < 1e-4 && !look(&a).2, "{:?}", look(&a));
+        assert!(a.passive_status().unwrap().ends_with("156% · hand"));
+        down(&mut a, "mod+-");
+        down(&mut a, "mod+0");
+        assert_eq!(look(&a), (crate::media::Tool::Hand, 1.0, true));
+        type_str(&mut a, "v");
+        assert_eq!(look(&a).0, crate::media::Tool::Pointer);
+
         // Opening it again switches to the tab instead of loading twice.
         a.active = 0;
         let _ = a.open_path("/tmp/pic.png".into(), true);
         assert_eq!((a.active, a.tabs.len()), (1, 2));
+        // Elsewhere H and V are letters.
+        open_text(&mut a, "notes.txt", "");
+        type_str(&mut a, "hv");
+        assert_eq!(a.doc().unwrap().text.to_string(), "hv");
     }
 
     #[test]

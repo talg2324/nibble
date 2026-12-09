@@ -17,12 +17,14 @@ pub enum Zone {
     /// The rendered side of a tab: Markdown / HTML preview, CSV table, SVG picture.
     Preview,
     Pdf,
+    /// An image tab's picture.
+    Image,
     /// A web tab's page: zoomed as a browser zooms (laid out anew).
     Web,
 }
 
 /// Pixels of a trackpad scroll that make one step (a mouse notch is one step).
-const PIXELS_PER_STEP: f32 = 40.0;
+pub const PIXELS_PER_STEP: f32 = 40.0;
 
 /// The operation that finds the innermost zone containing `at`.
 struct Find {

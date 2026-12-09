@@ -266,6 +266,9 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("mod++", FontBigger),       // numpad +
         ("mod+-", FontSmaller),
         ("mod+0", FontReset),
+        // Plain letters: only while an image tab has the keyboard (`Keymap::lookup_image`).
+        ("h", ImageHand),
+        ("v", ImagePointer),
         ("f12", GoToDefinition),
         ("shift+f12", FindReferences),
         ("f2", RenameSymbol),
@@ -423,7 +426,14 @@ impl Keymap {
         }
     }
 
+    /// The command for `chord` anywhere but in an image tab: the image-only ones are left out,
+    /// so their plain letters type as usual everywhere else.
     pub fn lookup(&self, chord: &KeyChord) -> Option<Command> {
+        self.map.get(chord).copied().filter(|c| !c.image_only())
+    }
+
+    /// The command for `chord` while an image tab has the keyboard.
+    pub fn lookup_image(&self, chord: &KeyChord) -> Option<Command> {
         self.map.get(chord).copied()
     }
 
@@ -534,6 +544,16 @@ mod tests {
         }
         let c = KeyChord::parse("ctrl+shift+k").unwrap();
         assert_eq!(c.caps().len(), 3);
+    }
+
+    #[test]
+    fn image_keys_only_in_an_image() {
+        let km = Keymap::default();
+        let h = KeyChord::parse("h").unwrap();
+        assert_eq!(km.lookup(&h), None, "a plain h types everywhere else");
+        assert_eq!(km.lookup_image(&h), Some(Command::ImageHand));
+        assert_eq!(km.lookup_image(&KeyChord::parse("v").unwrap()), Some(Command::ImagePointer));
+        assert_eq!(km.lookup_image(&KeyChord::parse("mod+s").unwrap()), Some(Command::Save));
     }
 
     #[test]

@@ -8,8 +8,9 @@
 use crate::pdf::PdfView;
 use crate::theme::Theme;
 use iced::widget::image::Handle;
-use iced::widget::{column, container, image as image_widget, mouse_area, space, text};
-use iced::{Alignment, ContentFit, Element, Length};
+use crate::image_view::ImageView;
+use iced::widget::{column, container, space, text};
+use iced::{Alignment, Element, Length};
 use iced_runtime::image::Allocation;
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
@@ -256,11 +257,152 @@ fn decode_frames(data: &[u8], first_only: bool) -> Result<Decoded, String> {
     Ok(Decoded { frames, width, height, format: format_name(format), bytes: data.len(), truncated })
 }
 
+/// Zoom steps (keys, a wheel notch) multiply the scale by this.
+pub const ZOOM_STEP: f32 = 1.25;
+/// The scale's range, in screen points per image pixel.
+const MIN_ZOOM: f32 = 0.05;
+const MAX_ZOOM: f32 = 32.0;
+
+/// What a drag in an image does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tool {
+    /// A click plays / pauses an animation.
+    #[default]
+    Pointer,
+    /// A drag pans.
+    Hand,
+}
+
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Pointer => "pointer",
+            Tool::Hand => "hand",
+        }
+    }
+}
+
+/// How an image sits in its pane: its scale and the image point at the pane's centre. The pane's
+/// size is known only when it is laid out, so the view writes it here (`pane`) for the keys.
+#[derive(Debug, Clone)]
+pub struct Look {
+    /// Screen points per image pixel; `None`: fitted to the pane (never enlarged).
+    pub zoom: Option<f32>,
+    /// The image point (in image pixels) shown at the pane's centre.
+    pub center: (f32, f32),
+    pub tool: Tool,
+    /// The image's size in pixels.
+    size: (f32, f32),
+    pane: std::cell::Cell<(f32, f32)>,
+}
+
+impl Look {
+    pub fn new(width: u32, height: u32) -> Self {
+        let size = (width.max(1) as f32, height.max(1) as f32);
+        Look { zoom: None, center: (size.0 / 2.0, size.1 / 2.0), tool: Tool::Pointer, size, pane: std::cell::Cell::new((0.0, 0.0)) }
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    pub fn pane(&self) -> (f32, f32) {
+        self.pane.get()
+    }
+
+    /// The view laid the pane out at this size.
+    pub fn set_pane(&self, w: f32, h: f32) {
+        self.pane.set((w, h));
+    }
+
+    /// The scale that fits the image in the pane, never above real size.
+    pub fn fit_scale(&self) -> f32 {
+        let (pw, ph) = self.pane.get();
+        if pw <= 0.0 || ph <= 0.0 {
+            return 1.0;
+        }
+        (pw / self.size.0).min(ph / self.size.1).min(1.0)
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.zoom.unwrap_or_else(|| self.fit_scale())
+    }
+
+    /// The image's place in the pane: its top-left corner (relative to the pane's) and its
+    /// drawn size, with the centre held inside the edges (`clamped`).
+    pub fn placement(&self) -> ((f32, f32), (f32, f32)) {
+        let s = self.scale();
+        let (pw, ph) = self.pane.get();
+        let (cx, cy) = self.clamped(self.center, s);
+        ((pw / 2.0 - cx * s, ph / 2.0 - cy * s), (self.size.0 * s, self.size.1 * s))
+    }
+
+    /// `c` moved so the picture covers the pane as far as it can: no empty margin on a side
+    /// while the other side is cut off, and centred along an axis where it is smaller.
+    fn clamped(&self, c: (f32, f32), s: f32) -> (f32, f32) {
+        let (pw, ph) = self.pane.get();
+        let axis = |c: f32, len: f32, pane: f32| {
+            let half = pane / 2.0 / s;
+            if len <= 2.0 * half { len / 2.0 } else { c.clamp(half, len - half) }
+        };
+        (axis(c.0, self.size.0, pw), axis(c.1, self.size.1, ph))
+    }
+
+    /// Multiply the scale by `factor`, keeping the image point under `at` (relative to the
+    /// pane's top-left; `None`: its centre) where it is. Returns the new scale.
+    pub fn zoom_by(&mut self, factor: f32, at: Option<(f32, f32)>) -> f32 {
+        let s0 = self.scale();
+        let mut s1 = (s0 * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        // Steps there and back land on 100% again.
+        if (s1 - 1.0).abs() < 0.02 {
+            s1 = 1.0;
+        }
+        let (pw, ph) = self.pane.get();
+        let (ax, ay) = at.unwrap_or((pw / 2.0, ph / 2.0));
+        let c = self.clamped(self.center, s0);
+        let (ix, iy) = (c.0 + (ax - pw / 2.0) / s0, c.1 + (ay - ph / 2.0) / s0);
+        self.zoom = Some(s1);
+        self.center = self.clamped((ix - (ax - pw / 2.0) / s1, iy - (ay - ph / 2.0) / s1), s1);
+        s1
+    }
+
+    /// Move the picture by `(dx, dy)` screen points (a drag to the right moves it right).
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let s = self.scale();
+        let c = self.clamped(self.center, s);
+        self.center = self.clamped((c.0 - dx / s, c.1 - dy / s), s);
+    }
+
+    /// Back to fitted and centred.
+    pub fn fit(&mut self) {
+        self.zoom = None;
+        self.center = (self.size.0 / 2.0, self.size.1 / 2.0);
+    }
+
+    /// One line for the status strip: `250% · hand`, `43% (fit) · pointer`.
+    pub fn describe(&self) -> String {
+        let fit = if self.zoom.is_none() { " (fit)" } else { "" };
+        format!("{:.0}%{fit} · {}", self.scale() * 100.0, self.tool.name())
+    }
+}
+
+/// What the mouse did in an image pane.
+#[derive(Debug, Clone, Copy)]
+pub enum ImageEvent {
+    /// Zoom by a factor about a point of the pane.
+    Zoom(f32, (f32, f32)),
+    /// A drag with the hand, in screen points.
+    Pan(f32, f32),
+    /// A click with the pointer.
+    Click,
+}
+
 /// A tab that shows a file instead of editing it.
 pub enum Media {
     Loading,
     Image {
         img: Arc<Decoded>,
+        look: Look,
         /// Playback clock origin (shifted on resume so the animation continues where it paused).
         started: Instant,
         paused_at: Option<Duration>,
@@ -287,13 +429,42 @@ pub struct Pins {
 
 impl Media {
     pub fn image(img: Arc<Decoded>) -> Self {
-        Media::Image { img, started: Instant::now(), paused_at: None, shown: 0, pins: Pins::default() }
+        let look = Look::new(img.width, img.height);
+        Media::Image { img, look, started: Instant::now(), paused_at: None, shown: 0, pins: Pins::default() }
+    }
+
+    /// The same file decoded again (it changed on disk): keep the tool, and the zoom and place
+    /// when the size is the same.
+    pub fn image_like(img: Arc<Decoded>, old: Option<&Media>) -> Self {
+        let mut m = Media::image(img);
+        if let (Media::Image { look, .. }, Some(old)) = (&mut m, old.and_then(Media::look)) {
+            if old.size == look.size {
+                *look = old.clone();
+            } else {
+                look.tool = old.tool;
+            }
+        }
+        m
+    }
+
+    pub fn look(&self) -> Option<&Look> {
+        match self {
+            Media::Image { look, .. } => Some(look),
+            _ => None,
+        }
+    }
+
+    pub fn look_mut(&mut self) -> Option<&mut Look> {
+        match self {
+            Media::Image { look, .. } => Some(look),
+            _ => None,
+        }
     }
 
     /// One redraw of a playing animation: move to the frame that is due if it is pinned, and
     /// return the frames to pin now (answer each with `pinned`).
     pub fn tick(&mut self) -> Vec<(usize, Handle)> {
-        let Media::Image { img, started, paused_at: None, shown, pins } = self else { return Vec::new() };
+        let Media::Image { img, started, paused_at: None, shown, pins, .. } = self else { return Vec::new() };
         if !img.animated() {
             return Vec::new();
         }
@@ -369,8 +540,8 @@ impl Media {
     pub fn status(&self) -> Option<String> {
         match self {
             Media::Pdf(v) => Some(v.status()),
-            Media::Image { img, paused_at, .. } => {
-                let mut s = img.describe();
+            Media::Image { img, paused_at, look, .. } => {
+                let mut s = format!("{} · {}", img.describe(), look.describe());
                 if paused_at.is_some() {
                     s.push_str(" · paused");
                 }
@@ -380,7 +551,7 @@ impl Media {
         }
     }
 
-    pub fn view<'a, Message: Clone + 'a>(&'a self, th: &Theme, on_click: Message) -> Element<'a, Message> {
+    pub fn view<'a, Message: Clone + 'a>(&'a self, th: &Theme, on: impl Fn(ImageEvent) -> Message + 'a) -> Element<'a, Message> {
         let note = |title: String, detail: String| -> Element<'a, Message> {
             column![text(title).size(14).color(th.foreground), text(detail).size(12).color(th.dim)]
                 .spacing(6)
@@ -392,9 +563,8 @@ impl Media {
             Media::Failed(e) => note("Can't show this file".into(), e.clone()),
             Media::Pdf(_) => space().into(),
             Media::Unsupported(what) => note(format!("{what} playback isn't supported yet"), "nib can't decode this file type.".into()),
-            Media::Image { img, shown, .. } => {
-                let pic = image_widget(img.frames[*shown].handle.clone()).content_fit(ContentFit::ScaleDown);
-                mouse_area(pic).on_press(on_click).into()
+            Media::Image { img, shown, look, .. } => {
+                return ImageView::new(img.frames[*shown].handle.clone(), look, on).into();
             }
         };
         container(body).center(Length::Fill).padding(12).into()
@@ -428,6 +598,65 @@ mod tests {
         assert_eq!(Kind::of(Path::new("README.md")), Kind::Markdown);
         assert_eq!(Kind::of(Path::new("index.htm")), Kind::Html);
         assert_eq!(Kind::of(Path::new("main.rs")), Kind::Text);
+    }
+
+    #[test]
+    fn zoom_and_pan() {
+        let mut l = Look::new(1000, 500);
+        l.set_pane(400.0, 400.0);
+        // Fitted: the wider side fills the pane, and it is centred.
+        assert_eq!(l.scale(), 0.4);
+        assert_eq!(l.placement(), ((0.0, 100.0), (400.0, 200.0)));
+        assert_eq!(l.describe(), "40% (fit) · pointer");
+
+        // The image point under the pointer stays under it.
+        let at = (100.0, 150.0);
+        let under = |l: &Look| {
+            let ((x, y), _) = l.placement();
+            ((at.0 - x) / l.scale(), (at.1 - y) / l.scale())
+        };
+        let before = under(&l);
+        l.zoom_by(4.0, Some(at));
+        assert!((l.scale() - 1.6).abs() < 1e-5);
+        let after = under(&l);
+        assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-3, "{before:?} {after:?}");
+
+        // Panning stops at the edges.
+        l.pan(1e6, 1e6);
+        assert_eq!(l.placement().0, (0.0, 0.0));
+        l.pan(-1e6, -1e6);
+        let ((x, y), (w, h)) = l.placement();
+        assert!((x + w - 400.0).abs() < 1e-3 && (y + h - 400.0).abs() < 1e-3);
+
+        // Steps there and back land on 100%; the range is clamped.
+        l.zoom_by(1.0 / 1.6, None);
+        assert_eq!(l.scale(), 1.0);
+        for _ in 0..100 {
+            l.zoom_by(ZOOM_STEP, None);
+        }
+        assert_eq!(l.scale(), MAX_ZOOM);
+
+        // A picture smaller than the pane stays centred whatever the pan.
+        l.zoom = Some(0.1);
+        l.pan(50.0, 50.0);
+        assert_eq!(l.placement(), ((150.0, 175.0), (100.0, 50.0)));
+
+        l.tool = Tool::Hand;
+        l.fit();
+        assert_eq!(l.describe(), "40% (fit) · hand");
+    }
+
+    #[test]
+    fn a_reload_keeps_the_look() {
+        let png = |w, h| decode(&encode(&RgbaImage::new(w, h), ImageFormat::Png)).map(Arc::new).unwrap();
+        let mut m = Media::image(png(8, 8));
+        let l = m.look_mut().unwrap();
+        l.zoom = Some(3.0);
+        l.tool = Tool::Hand;
+        let same = Media::image_like(png(8, 8), Some(&m));
+        assert_eq!(same.look().map(|l| (l.zoom, l.tool)), Some((Some(3.0), Tool::Hand)));
+        let other = Media::image_like(png(9, 8), Some(&m));
+        assert_eq!(other.look().map(|l| (l.zoom, l.tool)), Some((None, Tool::Hand)), "a new size starts fitted");
     }
 
     #[test]

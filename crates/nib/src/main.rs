@@ -19,6 +19,7 @@ mod gpu_pick;
 mod grammar_cli;
 mod headless;
 mod icons;
+mod image_view;
 mod links;
 mod math;
 mod media;

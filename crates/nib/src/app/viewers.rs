@@ -17,6 +17,7 @@ use iced::widget::{
     button, column, container, image as image_widget, markdown, mouse_area, row, scrollable, space, svg, text,
 };
 use iced::{mouse, Border, ContentFit, Element, Event, Length, Rectangle, Size, Task};
+use nib_editor::keymap::{Key, KeyChord};
 use nib_editor::{Command, Document};
 use nib_proto::Request;
 use std::cell::RefCell;
@@ -991,7 +992,7 @@ impl App {
     pub(super) fn on_media_decoded(&mut self, id: u64, r: Result<Arc<media::Decoded>, String>) -> Task<Message> {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.media = Some(match r {
-                Ok(img) => Media::image(img),
+                Ok(img) => Media::image_like(img, t.media.as_ref()),
                 Err(e) => Media::Failed(e),
             });
         }
@@ -1009,6 +1010,74 @@ impl App {
         let id = tab.id;
         let Some(m) = tab.media.as_mut() else { return Task::none() };
         Task::batch(m.tick().into_iter().map(|(i, h)| iced_runtime::image::allocate(h).map(move |r| Message::MediaPinned(id, i, r))))
+    }
+
+    /// The active tab is a picture, on screen.
+    pub(super) fn image_shown(&self) -> bool {
+        !self.ai.shown() && self.tab().and_then(|t| t.media.as_ref()).and_then(Media::look).is_some()
+    }
+
+    fn image_look(&mut self) -> Option<&mut media::Look> {
+        self.tabs.get_mut(self.active).and_then(|t| t.media.as_mut()).and_then(Media::look_mut)
+    }
+
+    pub(super) fn on_image(&mut self, ev: media::ImageEvent) -> Task<Message> {
+        self.focus = Focus::Main;
+        match ev {
+            media::ImageEvent::Zoom(factor, at) => {
+                let Some(s) = self.image_look().map(|l| l.zoom_by(factor, Some(at))) else { return Task::none() };
+                self.flash_info(format!("image {:.0}%", s * 100.0))
+            }
+            media::ImageEvent::Pan(dx, dy) => {
+                if let Some(l) = self.image_look() {
+                    l.pan(dx, dy);
+                }
+                Task::none()
+            }
+            media::ImageEvent::Click => self.handle(Message::MediaClick),
+        }
+    }
+
+    /// Zoom the picture `steps` steps about the pane's centre.
+    pub(super) fn zoom_image(&mut self, steps: i32) -> Task<Message> {
+        let Some(s) = self.image_look().map(|l| l.zoom_by(media::ZOOM_STEP.powi(steps), None)) else { return Task::none() };
+        self.flash_info(format!("image {:.0}%", s * 100.0))
+    }
+
+    pub(super) fn fit_image(&mut self) -> Task<Message> {
+        let Some(s) = self.image_look().map(|l| {
+            l.fit();
+            l.scale()
+        }) else {
+            return Task::none();
+        };
+        self.flash_info(format!("image fitted ({:.0}%)", s * 100.0))
+    }
+
+    pub(super) fn set_image_tool(&mut self, tool: media::Tool) -> Task<Message> {
+        let Some(l) = self.image_look() else { return Task::none() };
+        l.tool = tool;
+        self.flash_info(format!("image: {}", tool.name()))
+    }
+
+    /// Keys over a picture: the arrows pan it, and the image-only commands (H / V) act.
+    pub(super) fn image_key(&mut self, chord: KeyChord) -> Option<Task<Message>> {
+        let plain = !(chord.ctrl || chord.logo || chord.alt || chord.shift);
+        let (dx, dy) = match chord.key {
+            Key::Left if plain => (1.0, 0.0),
+            Key::Right if plain => (-1.0, 0.0),
+            Key::Up if plain => (0.0, 1.0),
+            Key::Down if plain => (0.0, -1.0),
+            _ => {
+                let c = self.keymap.lookup_image(&chord).filter(|c| c.image_only())?;
+                return Some(self.exec(c));
+            }
+        };
+        let l = self.image_look()?;
+        // A tenth of the pane per press.
+        let (pw, ph) = l.pane();
+        l.pan(dx * (pw / 10.0).max(20.0), dy * (ph / 10.0).max(20.0));
+        Some(Task::none())
     }
 
     /// Whether the main pane shows the active tab's rendered view (preview, table or picture).
@@ -1035,6 +1104,7 @@ impl App {
         match zone {
             Some(Zone::Preview) if self.preview_shown() => self.zoom_preview(steps),
             Some(Zone::Web) if self.web_front().is_some() => self.web_zoom_by(steps),
+            Some(Zone::Image) if self.image_shown() => self.zoom_image(steps),
             Some(Zone::Pdf) => {
                 let c = if steps > 0 { Command::FontBigger } else { Command::FontSmaller };
                 Task::batch((0..steps.unsigned_abs()).filter_map(|_| self.pdf_command(c)).collect::<Vec<_>>())
@@ -1350,7 +1420,7 @@ impl App {
                 let pane: Element<'a, Message> = ZoomZone::new(Zone::Pdf, v.view(th).map(Message::Pdf)).into();
                 return self.with_comments(tab, pane);
             }
-            return m.view(th, Message::MediaClick);
+            return ZoomZone::new(Zone::Image, m.view(th, Message::Image)).into();
         }
         if tab.kind == Kind::Docx {
             let (mut marks, tag) = self.ai_follow_view(tab.id);

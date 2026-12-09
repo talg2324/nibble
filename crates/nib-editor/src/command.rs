@@ -93,6 +93,8 @@ commands! {
     FontReset       => "font_reset",        "View",      "Font back to the default size (a preview or page: back to 100%)";
     TogglePreview   => "toggle_preview",    "View",      "Preview (Markdown, HTML) / table or text (CSV)";
     ToggleComments  => "toggle_comments",   "View",      "Comments beside a Word or PDF document: show / hide";
+    ImageHand       => "image_hand",        "View",      "Image: hand (drag to pan; the wheel zooms)";
+    ImagePointer    => "image_pointer",     "View",      "Image: pointer (a click plays / pauses an animation; the wheel zooms)";
     DocView         => "doc_view",          "View",      "Word document: its changes marked / accepted / as it was before them";
     ToggleTerminal  => "toggle_terminal",   "Panels",    "Terminals: open one, or show / hide them (hold it with H: hide / show terminals, B: toolbar)";
     NewTerminal     => "new_terminal",      "Panels",    "Another terminal";
@@ -122,4 +124,11 @@ commands! {
     ToggleBeginnerMode => "toggle_beginner_mode", "Settings", "Beginner mode (shortcut cheat sheet)";
     ToggleFullscreen => "toggle_fullscreen",  "Window",    "Fullscreen";
     NewWindow       => "new_window",        "Window",    "New window: another project on this machine (picks its folder first)";
+}
+
+impl Command {
+    /// Bound to plain letters, and acting only while an image tab has the keyboard.
+    pub fn image_only(self) -> bool {
+        matches!(self, Command::ImageHand | Command::ImagePointer)
+    }
 }
