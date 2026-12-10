@@ -11,7 +11,7 @@ use super::comment::{Comment, Draft, Reply};
 use super::plan::{self, Plan, PlanMsg};
 use super::text_box;
 use super::{async_sleep, App, Focus, Message, Pending};
-use crate::diff_view::{blend, status_word, DiffEvent, DiffView, Paint, Row, Talk};
+use crate::diff_view::{blend, status_word, Card, DiffEvent, DiffView, Paint, Row, Talk};
 use helix_core::Rope;
 use iced::advanced::widget::{operate, operation, Id as WidgetId};
 use iced::widget::{button, column, container, row, scrollable, space, text};
@@ -35,6 +35,10 @@ const PLAN_ID: &str = "diff-plan";
 const PAINT_KEPT: u64 = 12;
 /// Files with more diff lines than this are shown without syntax colours.
 const PAINT_LINES: usize = 4_000;
+/// The comments go in a margin on the right from this many columns; under their lines below.
+const MARGIN_FROM: usize = 96;
+/// Old and new side by side need this many columns for the code (else: one column).
+const SPLIT_FROM: usize = 64;
 
 /// Your own changes, as git has them; after these come everybody's work and each agent's.
 const SCOPES: [DiffScope; 3] = [DiffScope::Head, DiffScope::Unstaged, DiffScope::Staged];
@@ -83,6 +87,9 @@ fn comment_on(target: Option<&str>, body: String) -> Result<ReviewComment, Strin
     }
     Ok(c)
 }
+
+/// A line of a row: (file, hunk, line, its old number, its new number).
+type SideLine = (usize, usize, usize, Option<u32>, Option<u32>);
 
 /// What a comment being written is on.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +206,18 @@ pub struct View {
     plan_hidden: bool,
     /// The paths of `files`: a plan's diagram nodes naming one of them can be clicked.
     paths: HashSet<String>,
+    /// Old and new side by side when there is room (`[editor] diff_split`, `v`).
+    split_pref: bool,
+    /// The cursor is on the old side of a split row (else the new one).
+    left: bool,
+    /// Per row, a split row's new-side syntax colours (`paint` has the old side's).
+    paint_r: Vec<Vec<Paint>>,
+    /// The comments in the margin, top to bottom (empty without a margin).
+    cards: Vec<Card>,
+    /// The margin's comment the keys act on (`⇧O`, `⇧I`, a click).
+    picked: Option<String>,
+    /// Accepted threads are left out (`⇧X`).
+    hide_settled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -506,8 +525,62 @@ impl App {
 
     /// The comment the cursor is in.
     fn diff_comment_here(&self) -> Option<&ReviewComment> {
-        let Some(Row::Talk { comment: Some(id), .. }) = self.diff.rows.get(self.diff.cursor) else { return None };
+        let id = match (&self.diff.picked, self.diff.rows.get(self.diff.cursor)) {
+            (Some(id), _) => id,
+            (None, Some(Row::Talk { comment: Some(id), .. })) => id,
+            _ => return None,
+        };
         self.diff.review.comments.iter().find(|c| c.id == *id)
+    }
+
+    /// `[editor] diff_split`: old and new side by side when there is room.
+    pub(super) fn diff_set_split(&mut self, on: bool) {
+        let ui = &mut self.diff;
+        if ui.split_pref == on {
+            return;
+        }
+        ui.split_pref = on;
+        // The line the cursor is on, by its numbers: the two layouts have different rows.
+        let line = ui.rows.get(ui.cursor).and_then(|r| ui.side_line(r, true)).map(|(f, _, _, o, n)| (f, o, n));
+        let at = ui.place();
+        ui.rebuild();
+        ui.restore(at);
+        let Some((file, old, new)) = line else { return };
+        let found = ui.rows.iter().enumerate().find_map(|(i, r)| {
+            let (f, o, n) = match r {
+                Row::Line { file, old, new, .. } | Row::Pair { file, old, new, .. } => (*file, *old, *new),
+                _ => return None,
+            };
+            if f != file {
+                return None;
+            }
+            // An added or unchanged line by its new number (on the new side); a removed one by
+            // its old number (on the old side).
+            match (new, old) {
+                (Some(want), _) if n == Some(want) && (old.is_none() || o == old) => Some((i, false)),
+                (None, Some(want)) if o == Some(want) && matches!(r, Row::Pair { .. } | Row::Line { new: None, .. }) => Some((i, true)),
+                _ => None,
+            }
+        });
+        if let Some((i, left)) = found {
+            ui.cursor = i;
+            ui.left = left;
+            ui.reveal();
+        }
+    }
+
+    /// `v`: side by side, or one column; remembered in config.toml.
+    fn diff_toggle_split(&mut self) -> Task<Message> {
+        let on = !self.diff.split_pref;
+        self.diff_set_split(on);
+        let note = match (on, self.diff.split()) {
+            (true, true) => "old and new side by side",
+            (true, false) => "side by side once the window is wider; one column until then",
+            (false, _) => "one column",
+        };
+        let flash = self.flash_info(note);
+        let save = Task::perform(async move { nib_editor::Config::save_diff_split(on).err().map(|e| format!("{e:#}")) }, |e| Message::Ai(super::ai::Msg::Saved(e)));
+        Task::batch([flash, save])
     }
 
     /// The branch agent `id` works on and the one it lands on, if it started one.
@@ -875,12 +948,29 @@ impl App {
                 let ui = &mut self.diff;
                 ui.top = ui.top.saturating_add_signed(rows.round() as isize).min(ui.max_top());
             }
-            Msg::Event(DiffEvent::Click { row }) => {
+            Msg::Event(DiffEvent::Click { row, right }) => {
                 self.focus = Focus::Main;
-                self.diff.plan_let_go();
-                self.diff.cursor = row.min(self.diff.rows.len().saturating_sub(1));
-                if matches!(self.diff.rows.get(row), Some(Row::File { .. })) {
-                    self.diff.fold(None);
+                let ui = &mut self.diff;
+                ui.plan_let_go();
+                ui.picked = None;
+                ui.cursor = row.min(ui.rows.len().saturating_sub(1));
+                if matches!(ui.rows.get(row), Some(Row::Pair { .. })) {
+                    ui.left = !right;
+                }
+                if matches!(ui.rows.get(row), Some(Row::File { .. })) {
+                    ui.fold(None);
+                }
+            }
+            Msg::Event(DiffEvent::Card { card }) => {
+                self.focus = Focus::Main;
+                let ui = &mut self.diff;
+                ui.plan_let_go();
+                if let Some(c) = ui.cards.get(card).filter(|c| c.comment.is_some()) {
+                    let (id, anchor) = (c.comment.clone(), c.anchor);
+                    ui.picked = id;
+                    if !matches!(ui.rows.get(anchor), Some(Row::Gap) | None) {
+                        ui.cursor = anchor;
+                    }
                 }
             }
         }
@@ -934,19 +1024,36 @@ impl App {
         if let Some(id) = agent_of(self.diff.scope) {
             match chord.key {
                 // Back to the agent whose work this is (first: drop the mark).
-                Key::Esc if self.diff.mark.take().is_some() => return Some(Task::none()),
+                Key::Esc if self.diff.mark.take().is_some() || self.diff.picked.take().is_some() => return Some(Task::none()),
                 Key::Esc => {
                     self.ai_show_session(id);
                     return Some(Task::none());
                 }
                 Key::Char('c') => return Some(self.diff_comment(chord.shift)),
-                // ⇧O: the next open thread (o opens the line).
-                Key::Char('o') if chord.shift => {
-                    if !self.diff.review.comments.iter().any(|c| !c.resolved) {
-                        return Some(self.flash_info("no open threads"));
+                // ⇧O / ⇧I: the next / previous open thread (o opens the line); with none open,
+                // the next / previous of all.
+                Key::Char(k @ ('o' | 'i')) if chord.shift => {
+                    if self.diff.review.comments.is_empty() {
+                        return Some(self.flash_info("no threads"));
                     }
-                    self.diff.jump(false, |r| matches!(r, Row::Talk { kind: Talk::Head, comment: Some(_), .. }));
+                    let back = k == 'i';
+                    if self.diff.margin() > 0 {
+                        let open = self.diff.review.comments.iter().any(|c| !c.resolved);
+                        self.diff.pick(back, open);
+                    } else {
+                        self.diff.jump(back, |r| matches!(r, Row::Talk { kind: Talk::Head | Talk::Settled, comment: Some(_), .. }));
+                    }
                     return Some(Task::none());
+                }
+                // ⇧X: the accepted threads shown or left out.
+                Key::Char('x') if chord.shift => {
+                    let ui = &mut self.diff;
+                    ui.hide_settled = !ui.hide_settled;
+                    let at = ui.place();
+                    ui.rebuild();
+                    ui.restore(at);
+                    let hide = ui.hide_settled;
+                    return Some(self.flash_info(if hide { "accepted threads hidden (⇧X shows them)" } else { "accepted threads shown" }));
                 }
                 // What changed since the review was last sent, and back.
                 Key::Char('t') => {
@@ -976,6 +1083,9 @@ impl App {
         match chord.key {
             Key::Char('j') => ui.step(1),
             Key::Char('k') => ui.step(-1),
+            Key::Char('h') => ui.side(false),
+            Key::Char('l') => ui.side(true),
+            Key::Char('v') => return Some(self.diff_toggle_split()),
             Key::Char('n') => ui.jump(false, |r| matches!(r, Row::Hunk { .. })),
             Key::Char('p') if chord.shift => {
                 // Put away, the comments on the plan show above the files instead.
@@ -1020,8 +1130,8 @@ impl App {
             PageDown => ui.step(page),
             MoveDocStart => ui.step(isize::MIN / 2),
             MoveDocEnd => ui.step(isize::MAX / 2),
-            MoveLeft => ui.fold(Some(false)),
-            MoveRight => ui.fold(Some(true)),
+            MoveLeft => ui.side(false),
+            MoveRight => ui.side(true),
             _ => {}
         }
         Task::none()
@@ -1059,14 +1169,14 @@ impl App {
         if f.status == DiffStatus::Deleted {
             return self.flash_info(format!("{} is deleted", f.path));
         }
-        let line = match row {
-            Row::Line { hunk, line, new, .. } => new.or_else(|| {
+        let line = match (row, ui.side_line(row, true)) {
+            (_, Some((_, hunk, line, _, new))) => new.or_else(|| {
                 // A removed line: the first line after it that is still there.
-                let h = f.hunks.get(*hunk)?;
-                let after = h.lines[..*line].iter().filter(|l| l.kind != DiffLineKind::Del).count() as u32;
+                let h = f.hunks.get(hunk)?;
+                let after = h.lines[..line].iter().filter(|l| l.kind != DiffLineKind::Del).count() as u32;
                 Some(h.new_start + after)
             }),
-            Row::Hunk { hunk, .. } => f.hunks.get(*hunk).map(|h| h.new_start),
+            (Row::Hunk { hunk, .. }, _) => f.hunks.get(*hunk).map(|h| h.new_start),
             _ => None,
         };
         let goto = line.map(|l| Pos { line: l.saturating_sub(1), col: 0 });
@@ -1093,14 +1203,18 @@ impl App {
                 Row::Note { text, .. } => json!({ "kind": "note", "path": path, "text": text }),
                 Row::Gap => json!({ "kind": "gap" }),
                 Row::Talk { comment, text, .. } => json!({ "kind": "comment", "path": path, "comment": comment, "text": text }),
-                Row::Line { file, hunk, line, old, new } => {
-                    let l = ui.files.get(*file).and_then(|f| f.hunks.get(*hunk)).and_then(|h| h.lines.get(*line));
+                Row::Line { .. } | Row::Pair { .. } => {
+                    let side = matches!(r, Row::Pair { .. }).then_some(if ui.left { "old" } else { "new" });
+                    let Some((file, hunk, line, old, new)) = ui.side_line(r, false) else {
+                        return json!({ "kind": "line", "path": path, "side": side, "text": null });
+                    };
+                    let l = ui.files.get(file).and_then(|f| f.hunks.get(hunk)).and_then(|h| h.lines.get(line));
                     let sign = l.map(|l| match l.kind {
                         DiffLineKind::Add => "+",
                         DiffLineKind::Del => "-",
                         DiffLineKind::Context => " ",
                     });
-                    json!({ "kind": "line", "path": path, "hunk": hunk, "old": old, "new": new, "sign": sign, "text": l.map(|l| l.text.as_str()) })
+                    json!({ "kind": "line", "path": path, "hunk": hunk, "old": old, "new": new, "sign": sign, "text": l.map(|l| l.text.as_str()), "side": side })
                 }
             }
         });
@@ -1145,6 +1259,16 @@ impl App {
                 "dir": f.dir,
             })).collect::<Vec<_>>(),
             "rows": ui.rows.len(),
+            "split": ui.split(),
+            "split_pref": ui.split_pref,
+            "margin": ui.margin(),
+            "hide_accepted": ui.hide_settled,
+            // The margin's comments: whose card, beside which row, from which row down, its text.
+            "cards": ui.cards.iter().map(|c| json!({
+                "comment": c.comment, "anchor": c.anchor, "top": c.top, "span": c.span, "accepted": c.settled,
+                "lines": c.lines.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "picked": ui.picked,
             "top": ui.top,
             "cursor": ui.cursor,
             "at": at,
@@ -1214,7 +1338,7 @@ impl App {
         // The review's threads, and how many are still open.
         let threads = (agent_of(ui.scope).is_some() && !ui.review.comments.is_empty()).then(|| {
             let (n, open) = (ui.review.comments.len(), ui.review.comments.iter().filter(|c| !c.resolved).count());
-            text(format!("{n} thread{} · {open} open", if n == 1 { "" } else { "s" })).size(12).color(if open > 0 { th.warn } else { th.diff_add })
+            text(format!("{open} open · {} accepted", n - open)).size(12).color(if open > 0 { th.warn } else { th.diff_add })
         });
         let mut totals = row![
             text(files).size(12).color(dim),
@@ -1246,6 +1370,9 @@ impl App {
             }
             if !ui.review.comments.is_empty() {
                 acts = acts.push(self.hint("r", "reply")).push(self.hint("x", "resolve"));
+                if ui.review.comments.iter().any(|c| c.resolved) {
+                    acts = acts.push(self.hint("⇧X", if ui.hide_settled { "show accepted" } else { "hide accepted" }));
+                }
             }
             // Send: filled while there are comments it hasn't seen; outlined for ones sent before
             // and still open; dim with none.
@@ -1285,7 +1412,8 @@ impl App {
             self.hint("↑↓", "line"),
             self.hint("n p", "next / previous change"),
             self.hint("] [", "file"),
-            self.hint("←→", "fold"),
+            self.hint("←→", if ui.split() { "side · fold" } else { "fold" }),
+            self.hint("v", if ui.split_pref { "one column" } else { "side by side" }),
             self.hint("↵", "open in the editor"),
             self.hint("s", "next view"),
         ]
@@ -1293,8 +1421,9 @@ impl App {
         if ui.plan.is_some() {
             moves = moves.push(self.hint("⇧P", if ui.plan_hidden { "show plan" } else { "hide plan" }));
         }
-        if agent_of(ui.scope).is_some() && ui.review.comments.iter().any(|c| !c.resolved) {
-            moves = moves.push(self.hint("⇧O", "next open thread"));
+        if agent_of(ui.scope).is_some() && !ui.review.comments.is_empty() {
+            let open = ui.review.comments.iter().any(|c| !c.resolved);
+            moves = moves.push(self.hint("⇧O ⇧I", if open { "next / previous open thread" } else { "next / previous thread" }));
         }
         // Whose pull request this is: the agent's branch and where it lands.
         let branch: Element<'_, Message> = match agent_of(ui.scope) {
@@ -1409,7 +1538,11 @@ impl App {
                     .into()
             }));
             let list = scrollable(list).style(crate::theme::scrollbar).width(LIST_WIDTH).height(Length::Fill);
-            let view = DiffView::new(&ui.files, &ui.rows, &ui.paint, th, ui.top, ui.cursor, focused, self.face, |e| Message::Diff(Msg::Event(e))).mark(ui.mark);
+            let picked = ui.picked.as_ref().and_then(|id| ui.cards.iter().position(|c| c.comment.as_ref() == Some(id)));
+            let view = DiffView::new(&ui.files, &ui.rows, &ui.paint, th, ui.top, ui.cursor, focused, self.face, |e| Message::Diff(Msg::Event(e)))
+                .mark(ui.mark)
+                .split(ui.split(), !ui.left, &ui.paint_r)
+                .margin(ui.margin(), &ui.cards, picked);
             let mut body = row![list, self.vrule()];
             if let Some(pane) = plan_pane() {
                 body = body.push(pane).push(self.vrule());
@@ -1428,7 +1561,18 @@ impl View {
         let poll = self.poll;
         let scope = if agent_of(self.scope).is_some() || self.scope == DiffScope::Everyone { DiffScope::Head } else { self.scope };
         let (work, landing) = if agents_stay { (std::mem::take(&mut self.work), self.landing) } else { Default::default() };
-        *self = View { scope, poll, polling: self.polling, height: self.height, plan_hidden: self.plan_hidden, work, landing, ..Default::default() };
+        *self = View {
+            scope,
+            poll,
+            polling: self.polling,
+            height: self.height,
+            plan_hidden: self.plan_hidden,
+            split_pref: self.split_pref,
+            hide_settled: self.hide_settled,
+            work,
+            landing,
+            ..Default::default()
+        };
     }
 
     /// The plan pane shows.
@@ -1476,25 +1620,29 @@ impl View {
 
     /// Move the cursor by `by` rows (skipping the gaps between files) and keep it in view.
     fn step(&mut self, by: isize) {
-        // Moving plainly lets go of the lines picked (`select` puts the mark back).
+        // Moving plainly lets go of the lines picked (`select` puts the mark back), and of the
+        // comment picked in the margin.
         self.mark = None;
+        self.picked = None;
         let last = self.rows.len().saturating_sub(1);
-        let mut to = self.cursor.saturating_add_signed(by).min(last);
-        while matches!(self.rows.get(to), Some(Row::Gap)) && to > 0 && to < last {
-            to = if by < 0 { to - 1 } else { to + 1 };
-        }
-        self.cursor = to;
+        let to = self.cursor.saturating_add_signed(by).min(last);
+        // Not on a gap: the next row that isn't one the way it went, else the nearest the
+        // other way (the margin's room above the files and under the last of them is gaps).
+        let real = |i: &usize| !matches!(self.rows.get(*i), Some(Row::Gap));
+        let ahead = if by < 0 { (0..=to).rev().find(real) } else { (to..=last).find(real) };
+        let behind = if by < 0 { (to..=last).find(real) } else { (0..=to).rev().find(real) };
+        self.cursor = ahead.or(behind).unwrap_or(to);
         self.reveal();
     }
 
     /// To the next (or previous) row that `want`s.
     /// ⇧↑ / ⇧↓: move, picking the lines from where this began to the cursor (for a comment).
     fn select(&mut self, by: isize) {
-        let from = self.mark.or(matches!(self.rows.get(self.cursor), Some(Row::Line { .. })).then_some(self.cursor));
+        let from = self.mark.or(matches!(self.rows.get(self.cursor), Some(Row::Line { .. } | Row::Pair { .. })).then_some(self.cursor));
         self.step(by);
         // Only lines of code, of one file.
         let file = from.and_then(|m| self.rows.get(m)).and_then(Row::file);
-        self.mark = from.filter(|_| matches!(self.rows.get(self.cursor), Some(Row::Line { file: f, .. }) if Some(*f) == file));
+        self.mark = from.filter(|_| matches!(self.rows.get(self.cursor), Some(Row::Line { file: f, .. } | Row::Pair { file: f, .. }) if Some(*f) == file));
     }
 
     /// To file `path` (unfolded), at the first line of its diff that has `symbol`'s last part
@@ -1506,10 +1654,17 @@ impl View {
         }
         let word = symbol.and_then(|s| s.rsplit("::").next()).map(str::trim).filter(|w| !w.is_empty());
         let text = |hunk: usize, line: usize| self.files[i].hunks.get(hunk).and_then(|h| h.lines.get(line)).map_or("", |l| l.text.as_str());
-        let line = word.and_then(|w| self.rows.iter().position(|r| matches!(r, Row::Line { file, hunk, line, .. } if *file == i && has_word(text(*hunk, *line), w))));
+        let has = |r: &Row, w: &str| match r {
+            Row::Line { file, hunk, line, .. } => *file == i && has_word(text(*hunk, *line), w),
+            Row::Pair { file, hunk, left, right, .. } => *file == i && [right, left].into_iter().flatten().any(|l| has_word(text(*hunk, *l), w)),
+            _ => false,
+        };
+        let line = word.and_then(|w| self.rows.iter().position(|r| has(r, w)));
         let head = self.rows.iter().position(|r| matches!(r, Row::File { file, .. } if *file == i));
         let Some(at) = line.or(head) else { return false };
         self.mark = None;
+        self.picked = None;
+        self.left = false;
         self.cursor = at;
         self.top = at.saturating_sub(3).min(self.max_top());
         true
@@ -1517,6 +1672,7 @@ impl View {
 
     fn jump(&mut self, back: bool, want: impl Fn(&Row) -> bool) {
         self.mark = None;
+        self.picked = None;
         let found = if back {
             self.rows[..self.cursor.min(self.rows.len())].iter().rposition(&want)
         } else {
@@ -1580,22 +1736,26 @@ impl View {
     /// to the cursor (on the side that is there now if any of them is, else the removed ones),
     /// the file under a header, or the comment the cursor is in (an answer).
     fn target(&self) -> Option<(On, u32, u32)> {
+        if let Some(id) = &self.picked {
+            return Some((On::Reply { to: id.clone() }, 0, 0));
+        }
         let row = self.rows.get(self.cursor)?;
         if let Row::Talk { comment: Some(id), .. } = row {
             return Some((On::Reply { to: id.clone() }, 0, 0));
         }
         let file = row.file()?;
         let path = self.files.get(file)?.path.clone();
-        if !matches!(row, Row::Line { .. }) {
+        if !matches!(row, Row::Line { .. } | Row::Pair { .. }) {
             return Some((On::File { path }, 0, 0));
         }
         let (a, b) = (self.mark.unwrap_or(self.cursor).min(self.cursor), self.mark.unwrap_or(self.cursor).max(self.cursor));
         // The lines of this file between the two, with their text.
         let lines: Vec<(Option<u32>, Option<u32>, &str)> = self.rows[a..=b.min(self.rows.len() - 1)]
             .iter()
-            .filter_map(|r| match r {
-                Row::Line { file: f, hunk, line, old, new } if *f == file => Some((*old, *new, self.files[file].hunks.get(*hunk)?.lines.get(*line)?.text.as_str())),
-                _ => None,
+            .filter_map(|r| {
+                let (f, hunk, line, old, new) = self.side_line(r, false)?;
+                (f == file).then_some(())?;
+                Some((old, new, self.files[file].hunks.get(hunk)?.lines.get(line)?.text.as_str()))
             })
             .collect();
         let old = lines.iter().all(|(_, new, _)| new.is_none());
@@ -1607,6 +1767,11 @@ impl View {
 
     /// Put the cursor on the last row of the comment being typed, in view.
     fn show_draft(&mut self) {
+        if let Some(c) = self.cards.iter().find(|c| c.lines.iter().any(|(k, _)| *k == Talk::Draft)) {
+            let (top, end) = (c.top, c.end());
+            self.show_rows(top, end);
+            return;
+        }
         if let Some(i) = self.rows.iter().rposition(|r| matches!(r, Row::Talk { kind: Talk::Draft, .. })) {
             self.cursor = i;
             let h = self.height.max(1);
@@ -1644,13 +1809,174 @@ impl View {
         paint
     }
 
-    /// The rows of comment `c`, under row-of-code `file`.
-    fn talk(&mut self, file: Option<usize>, c: &ReviewComment, placed: bool) {
-        let width = self.cols.saturating_sub(2 * 3 + 12);
-        let mut push = |kind: Talk, text: String| {
-            self.rows.push(Row::Talk { file, comment: Some(c.id.clone()), kind, text });
-            self.paint.push(Vec::new());
+    /// The line of row `r` the cursor's side has, as (file, hunk, line, old number, new
+    /// number): a unified row's own; a split row's on the side the cursor is on (`either`: or
+    /// the other side when that one is empty).
+    fn side_line(&self, r: &Row, either: bool) -> Option<SideLine> {
+        match *r {
+            Row::Line { file, hunk, line, old, new } => Some((file, hunk, line, old, new)),
+            Row::Pair { file, hunk, left, right, old, new } => {
+                // Unchanged, one line on both sides with both numbers.
+                let same = left.is_some() && left == right;
+                let l = left.map(|l| (file, hunk, l, old, if same { new } else { None }));
+                let r = right.map(|r| (file, hunk, r, if same { old } else { None }, new));
+                match (!self.left, either) {
+                    (true, false) => r,
+                    (false, false) => l,
+                    (true, true) => r.or(l),
+                    (false, true) => l.or(r),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// ←→ / h l: to the old or new side of a split row; already there, or on any other row,
+    /// fold (←) or unfold (→) the file.
+    fn side(&mut self, right: bool) {
+        if matches!(self.rows.get(self.cursor), Some(Row::Pair { .. })) && self.left == right {
+            self.left = !right;
+            self.mark = None;
+            return;
+        }
+        self.fold(Some(right));
+    }
+
+    /// Rows `top..end` in view, as many as fit.
+    fn show_rows(&mut self, top: usize, end: usize) {
+        let h = self.height.max(1);
+        if end > self.top + h {
+            self.top = end.saturating_sub(h);
+        }
+        if top < self.top {
+            self.top = top;
+        }
+    }
+
+    /// `⇧O` / `⇧I`: pick the margin's next (`back`: previous) comment after the one picked or
+    /// the cursor's row, of the open ones (`open`) or of all; round to the first at the end.
+    fn pick(&mut self, back: bool, open: bool) {
+        let comments = &self.review.comments;
+        let wanted: Vec<usize> = (0..self.cards.len())
+            .filter(|&i| self.cards[i].comment.as_ref().is_some_and(|id| comments.iter().any(|c| c.id == *id && (!open || !c.resolved))))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let here = self.picked.as_ref().and_then(|id| self.cards.iter().position(|c| c.comment.as_ref() == Some(id)));
+        let at = |i: usize| self.cards[i].anchor;
+        let next = if back {
+            match here {
+                Some(h) => wanted.iter().rev().find(|&&i| i < h),
+                None => wanted.iter().rev().find(|&&i| at(i) < self.cursor),
+            }
+            .or(wanted.last())
+        } else {
+            match here {
+                Some(h) => wanted.iter().find(|&&i| i > h),
+                None => wanted.iter().find(|&&i| at(i) > self.cursor),
+            }
+            .or(wanted.first())
         };
+        let Some(&i) = next else { return };
+        let (id, anchor, top, end) = (self.cards[i].comment.clone(), self.cards[i].anchor, self.cards[i].top, self.cards[i].end());
+        self.mark = None;
+        self.picked = id;
+        if !matches!(self.rows.get(anchor), Some(Row::Gap) | None) {
+            self.cursor = anchor;
+        }
+        self.show_rows(anchor.min(top), end);
+    }
+
+    /// The margin's width in columns (0: the comments go under their lines).
+    fn margin(&self) -> usize {
+        // Only where there is a review: an agent's work.
+        if self.cols >= MARGIN_FROM && agent_of(self.scope).is_some() {
+            (self.cols * 3 / 10).clamp(30, 52)
+        } else {
+            0
+        }
+    }
+
+    /// Old and new side by side: asked for, and there is room.
+    fn split(&self) -> bool {
+        self.split_pref && self.cols.saturating_sub(self.margin()) >= SPLIT_FROM
+    }
+
+    /// Columns a comment's text gets.
+    fn talk_width(&self) -> usize {
+        match self.margin() {
+            0 => self.cols.saturating_sub(2 * 3 + 12),
+            m => m - 4,
+        }
+    }
+
+    fn push(&mut self, row: Row) {
+        self.push_painted(row, Vec::new(), Vec::new());
+    }
+
+    fn push_painted(&mut self, row: Row, left: Vec<Paint>, right: Vec<Paint>) {
+        self.rows.push(row);
+        self.paint.push(left);
+        self.paint_r.push(right);
+    }
+
+    /// The comment's rows of text, beside or under the code: a card in the margin beside the
+    /// last row so far (`anchor`), or rows under it. `join`: added to the card before (an
+    /// answer being written to it).
+    fn emit(&mut self, file: Option<usize>, comment: Option<String>, settled: bool, span: Option<(usize, usize)>, lines: Vec<(Talk, String)>, join: bool) {
+        if self.margin() == 0 {
+            for (kind, text) in lines {
+                self.push(Row::Talk { file, comment: comment.clone(), kind, text });
+            }
+            return;
+        }
+        if join {
+            if let Some(c) = self.cards.last_mut() {
+                c.lines.extend(lines);
+                return;
+            }
+        }
+        let anchor = self.rows.len().saturating_sub(1);
+        self.cards.push(Card { comment, anchor, top: anchor, span, settled, lines });
+    }
+
+    /// A row's line on side `old` (the removed lines' numbers) or not: its number there.
+    fn side_no(r: &Row, old: bool) -> Option<u32> {
+        match r {
+            Row::Line { old: o, new: n, .. } | Row::Pair { old: o, new: n, .. } => {
+                if old {
+                    *o
+                } else {
+                    *n
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The rows of file `file` from the one `c` starts on to the last so far (where it ends).
+    fn span_of(&self, file: usize, c: &ReviewComment) -> Option<(usize, usize)> {
+        let end = self.rows.len().checked_sub(1)?;
+        let mut start = end;
+        for i in (0..end).rev() {
+            let r = &self.rows[i];
+            if r.file() != Some(file) || matches!(r, Row::File { .. }) {
+                break;
+            }
+            match Self::side_no(r, c.old) {
+                Some(n) if n < c.start_line => break,
+                Some(_) => start = i,
+                None => {}
+            }
+        }
+        Some((start, end))
+    }
+
+    /// The rows of comment `c`'s text (where it is, when it is not shown at its own lines).
+    fn talk_lines(&self, c: &ReviewComment, placed: bool) -> Vec<(Talk, String)> {
+        let width = self.talk_width();
+        let mut out = Vec::new();
         // Where it is, when it is not shown under its own lines.
         let place = match (&c.path, placed, c.start_line) {
             (Some(_), true, _) => String::new(),
@@ -1669,27 +1995,45 @@ impl View {
         };
         // How the thread stands, first (`diff_view` colours it): open, or accepted, and by whom.
         let stands = if c.resolved { format!("accepted by {}", if c.resolved_by.is_empty() { "user" } else { c.resolved_by.as_str() }) } else { "open".to_string() };
-        let head = format!("{stands} · {} · {}{place}{lines}{state}", c.id, c.author);
-        if c.resolved {
-            let first = c.body.lines().next().unwrap_or("");
-            push(Talk::Settled, format!("{head} · {}", first.chars().take(width.saturating_sub(head.chars().count() + 3).max(8)).collect::<String>()));
-            return;
+        // In the margin, who first and where on a row of its own: it is narrow.
+        let (head, more) = match self.margin() {
+            0 => (format!("{stands} · {} · {}{place}{lines}{state}", c.id, c.author), String::new()),
+            _ => (format!("{stands} · {} · {}", c.id, c.author), format!("{place}{lines}{state}").trim_start_matches(" · ").to_string()),
+        };
+        // An accepted thread shows all it said too, dimmer: what a reviewer that signed off
+        // wrote is still there to read before landing.
+        let (head_kind, body_kind, reply_kind) = if c.resolved { (Talk::Settled, Talk::Faded, Talk::Faded) } else { (Talk::Head, Talk::Body, Talk::Reply) };
+        // Only its first row is the head (what ⇧O stops at); the rest of a long one, dimmer.
+        for (i, l) in wrap(&head, width).into_iter().enumerate() {
+            out.push((if i == 0 { head_kind } else if c.resolved { Talk::Faded } else { Talk::Hint }, l));
         }
-        push(Talk::Head, head);
+        for l in wrap(&more, width).into_iter().filter(|_| !more.is_empty()) {
+            out.push((if c.resolved { Talk::Faded } else { Talk::Hint }, l));
+        }
         for l in wrap(&c.body, width) {
-            push(Talk::Body, l);
+            out.push((body_kind, l));
         }
         for r in &c.replies {
             for (i, l) in wrap(&format!("{}: {}", r.author, r.body), width.saturating_sub(2)).into_iter().enumerate() {
-                push(Talk::Reply, format!("{}{l}", if i == 0 { "↳ " } else { "  " }));
+                out.push((reply_kind, format!("{}{l}", if i == 0 { "↳ " } else { "  " })));
             }
         }
+        out
     }
 
-    /// The rows of the comment being typed, if `fits` says it is for here.
-    fn draft_rows(&mut self, file: Option<usize>, fits: impl Fn(&Writing) -> bool) {
+    /// Comment `c`, by row-of-code `file` (`span`: the rows it is on), with the answer to it
+    /// being written.
+    fn talk(&mut self, file: Option<usize>, c: &ReviewComment, placed: bool, span: Option<(usize, usize)>) {
+        let lines = self.talk_lines(c, placed);
+        self.emit(file, Some(c.id.clone()), c.resolved, span, lines, false);
+        self.draft_rows(file, true, |w| matches!(&w.on, On::Reply { to } if *to == c.id));
+    }
+
+    /// The rows of the comment being typed, if `fits` says it is for here. `join`: in the
+    /// margin, in the card before (it answers that one).
+    fn draft_rows(&mut self, file: Option<usize>, join: bool, fits: impl Fn(&Writing) -> bool) {
         let Some(w) = self.writing.as_ref().filter(|w| fits(w)) else { return };
-        let width = self.cols.saturating_sub(2 * 3 + 12);
+        let width = self.talk_width();
         let what = match &w.on {
             On::Reply { to } => format!("answer to {to}"),
             On::Whole => "comment on the work as a whole".to_string(),
@@ -1702,11 +2046,8 @@ impl View {
         with_caret.insert(w.draft.body.caret(), '▏');
         let body = wrap(&with_caret, width);
         rows.extend(body.into_iter().map(|l| (Talk::Draft, l)));
-        rows.push((Talk::Hint, "↵ save · ⇧↵ new line · esc cancel".to_string()));
-        for (kind, text) in rows {
-            self.rows.push(Row::Talk { file, comment: None, kind, text });
-            self.paint.push(Vec::new());
-        }
+        rows.extend(wrap("↵ save · ⇧↵ new line · esc cancel", width).into_iter().map(|l| (Talk::Hint, l)));
+        self.emit(file, None, false, None, rows, join);
     }
 
     /// `rows` and `paint` from `files`, `closed`, the review and the comment being typed.
@@ -1715,33 +2056,44 @@ impl View {
         self.closed.retain(|p| live.contains(p.as_str()));
         self.rows.clear();
         self.paint.clear();
+        self.paint_r.clear();
+        self.cards.clear();
+        let split = self.split();
         let files = std::mem::take(&mut self.files);
-        let comments = std::mem::take(&mut self.review.comments);
+        let mut comments = std::mem::take(&mut self.review.comments);
+        let hidden = if self.hide_settled { comments.iter().filter(|c| c.resolved).count() } else { 0 };
+        let kept: Vec<ReviewComment> = if self.hide_settled { comments.iter().filter(|c| !c.resolved).cloned().collect() } else { Vec::new() };
+        let shown_comments: &[ReviewComment] = if self.hide_settled { &kept } else { &comments };
         // Above the files: comments on the work as a whole, on files not in this diff, and
-        // (while its pane, where they show otherwise, is put away) on the plan.
+        // (while its pane, where they show otherwise, is put away) on the plan. In the margin,
+        // at its top, with room left for them above the files.
         let pane = self.plan_shown();
-        for c in comments.iter().filter(|c| !(c.plan && pane) && c.path.as_deref().is_none_or(|p| !files.iter().any(|f| f.path == p))) {
-            self.talk(None, c, false);
-            self.draft_rows(None, |w| matches!(&w.on, On::Reply { to } if *to == c.id));
+        for c in shown_comments.iter().filter(|c| !(c.plan && pane) && c.path.as_deref().is_none_or(|p| !files.iter().any(|f| f.path == p))) {
+            self.talk(None, c, false, None);
         }
-        self.draft_rows(None, |w| w.on == On::Whole);
-        if !self.rows.is_empty() && !files.is_empty() {
-            self.rows.push(Row::Gap);
-            self.paint.push(Vec::new());
+        self.draft_rows(None, false, |w| w.on == On::Whole);
+        if hidden > 0 && self.margin() == 0 {
+            self.push(Row::Talk { file: None, comment: None, kind: Talk::Hint, text: format!("{hidden} accepted thread{} hidden (⇧X shows)", if hidden == 1 { "" } else { "s" }) });
+        }
+        // Cards above the files are all at row 0: rows enough for them before the first file.
+        let above: usize = self.cards.iter().map(|c| c.lines.len() + 1).sum();
+        for _ in 0..above {
+            self.push(Row::Gap);
+        }
+        if !self.rows.is_empty() && !files.is_empty() && above == 0 {
+            self.push(Row::Gap);
         }
         for (file, f) in files.iter().enumerate() {
             if file > 0 {
-                self.rows.push(Row::Gap);
-                self.paint.push(Vec::new());
+                self.push(Row::Gap);
             }
             let open = !self.closed.contains(&f.path);
-            self.rows.push(Row::File { file, open });
-            self.paint.push(Vec::new());
+            self.push(Row::File { file, open });
             if !open {
                 continue;
             }
             // Which of this file's comments have a line of this diff to sit under.
-            let mine: Vec<&ReviewComment> = comments.iter().filter(|c| c.path.as_deref() == Some(f.path.as_str())).collect();
+            let mine: Vec<&ReviewComment> = shown_comments.iter().filter(|c| c.path.as_deref() == Some(f.path.as_str())).collect();
             let shown = |c: &ReviewComment| {
                 c.start_line > 0
                     && f.hunks.iter().any(|h| {
@@ -1751,10 +2103,9 @@ impl View {
             };
             // Under the header: on the file itself, or on lines this diff does not show.
             for c in mine.iter().filter(|c| !shown(c)) {
-                self.talk(Some(file), c, c.start_line == 0);
-                self.draft_rows(Some(file), |w| matches!(&w.on, On::Reply { to } if *to == c.id));
+                self.talk(Some(file), c, c.start_line == 0, None);
             }
-            self.draft_rows(Some(file), |w| matches!(&w.on, On::File { path } if *path == f.path));
+            self.draft_rows(Some(file), false, |w| matches!(&w.on, On::File { path } if *path == f.path));
             let note = if f.binary {
                 Some("binary file")
             } else if f.hunks.is_empty() {
@@ -1767,40 +2118,94 @@ impl View {
                 None
             };
             if let Some(text) = note {
-                self.rows.push(Row::Note { file, text });
-                self.paint.push(Vec::new());
+                self.push(Row::Note { file, text });
             }
-            let mut paint = self.paint_of(f).into_iter();
+            let paint = self.paint_of(f);
+            let mut first = 0;
             for (hunk, h) in f.hunks.iter().enumerate() {
-                self.rows.push(Row::Hunk { file, hunk });
-                self.paint.push(Vec::new());
+                self.push(Row::Hunk { file, hunk });
+                let painted = |line: usize| paint.get(first + line).cloned().unwrap_or_default();
+                // Per row of this hunk: its lines on each side, and their numbers there.
+                let mut rows: Vec<Row> = Vec::new();
                 let (mut old, mut new) = (h.old_start, h.new_start);
-                for (line, l) in h.lines.iter().enumerate() {
-                    let (o, n) = match l.kind {
-                        DiffLineKind::Context => (Some(old), Some(new)),
-                        DiffLineKind::Del => (Some(old), None),
-                        DiffLineKind::Add => (None, Some(new)),
-                    };
-                    old += u32::from(o.is_some());
-                    new += u32::from(n.is_some());
-                    self.rows.push(Row::Line { file, hunk, line, old: o, new: n });
-                    self.paint.push(paint.next().unwrap_or_default());
-                    // The comments that end on this line, on its side.
-                    let here = |c: &ReviewComment| c.start_line > 0 && if c.old { l.kind == DiffLineKind::Del && o == Some(c.end_line) } else { n == Some(c.end_line) };
-                    for c in mine.iter().filter(|c| here(c)) {
-                        self.talk(Some(file), c, true);
-                        self.draft_rows(Some(file), |w| matches!(&w.on, On::Reply { to } if *to == c.id));
+                if split {
+                    let mut i = 0;
+                    while i < h.lines.len() {
+                        if h.lines[i].kind == DiffLineKind::Context {
+                            rows.push(Row::Pair { file, hunk, left: Some(i), right: Some(i), old: Some(old), new: Some(new) });
+                            (old, new, i) = (old + 1, new + 1, i + 1);
+                            continue;
+                        }
+                        // A run of removed lines and the added ones after it, side by side.
+                        let dels: Vec<usize> = (i..h.lines.len()).take_while(|&k| h.lines[k].kind == DiffLineKind::Del).collect();
+                        let from = i + dels.len();
+                        let adds: Vec<usize> = (from..h.lines.len()).take_while(|&k| h.lines[k].kind == DiffLineKind::Add).collect();
+                        i = from + adds.len();
+                        for k in 0..dels.len().max(adds.len()) {
+                            let (l, r) = (dels.get(k).copied(), adds.get(k).copied());
+                            rows.push(Row::Pair { file, hunk, left: l, right: r, old: l.map(|_| old), new: r.map(|_| new) });
+                            old += u32::from(l.is_some());
+                            new += u32::from(r.is_some());
+                        }
                     }
-                    self.draft_rows(Some(file), |w| match &w.on {
-                        On::Lines { path, old, .. } => *path == f.path && if *old { l.kind == DiffLineKind::Del && o == Some(w.draft.end_line) } else { n == Some(w.draft.end_line) },
+                } else {
+                    for (line, l) in h.lines.iter().enumerate() {
+                        let (o, n) = match l.kind {
+                            DiffLineKind::Context => (Some(old), Some(new)),
+                            DiffLineKind::Del => (Some(old), None),
+                            DiffLineKind::Add => (None, Some(new)),
+                        };
+                        old += u32::from(o.is_some());
+                        new += u32::from(n.is_some());
+                        rows.push(Row::Line { file, hunk, line, old: o, new: n });
+                    }
+                }
+                for row in rows {
+                    // The removed line on this row (its number is on the old side), and the
+                    // number on the new side.
+                    let (del, o, n) = match &row {
+                        Row::Line { line, old, new, .. } => (h.lines[*line].kind == DiffLineKind::Del, *old, *new),
+                        Row::Pair { left, old, new, .. } => (left.is_some_and(|l| h.lines[l].kind == DiffLineKind::Del), *old, *new),
+                        _ => (false, None, None),
+                    };
+                    let (lp, rp) = match &row {
+                        Row::Line { line, .. } => (painted(*line), Vec::new()),
+                        Row::Pair { left, right, .. } => (left.map(&painted).unwrap_or_default(), right.map(&painted).unwrap_or_default()),
+                        _ => Default::default(),
+                    };
+                    self.push_painted(row, lp, rp);
+                    // The comments that end on this row, on their side.
+                    let here = |old: bool, end: u32| if old { del && o == Some(end) } else { n == Some(end) };
+                    for c in mine.iter().filter(|c| c.start_line > 0 && here(c.old, c.end_line)) {
+                        let span = self.span_of(file, c);
+                        self.talk(Some(file), c, true, span);
+                    }
+                    self.draft_rows(Some(file), false, |w| match &w.on {
+                        On::Lines { path, old, .. } => *path == f.path && here(*old, w.draft.end_line),
                         _ => false,
                     });
                 }
+                first += h.lines.len();
             }
             if f.truncated {
-                self.rows.push(Row::Note { file, text: "… the rest of this file's diff is too long to show" });
-                self.paint.push(Vec::new());
+                self.push(Row::Note { file, text: "… the rest of this file's diff is too long to show" });
             }
+        }
+        // The margin's cards, each beside its line or, when the one above reaches down to it,
+        // under that one; rows enough under the code for the last.
+        let mut below = 0;
+        for c in &mut self.cards {
+            c.top = c.anchor.max(below);
+            below = c.end() + 1;
+        }
+        if hidden > 0 && self.margin() > 0 {
+            let anchor = self.rows.len().saturating_sub(1);
+            let text = format!("{hidden} accepted thread{} hidden (⇧X shows)", if hidden == 1 { "" } else { "s" });
+            self.cards.push(Card { comment: None, anchor, top: anchor.max(below), span: None, settled: true, lines: vec![(Talk::Hint, text)] });
+            below = self.cards.last().map_or(below, |c| c.end() + 1);
+        }
+        while self.rows.len() < below {
+            self.push(Row::Gap);
         }
         // Colours that none of the last few diffs used are dropped (an emptied view, between
         // two scopes, is not a diff).
@@ -1813,11 +2218,22 @@ impl View {
             self.paths = files.iter().map(|f| f.path.clone()).collect();
         }
         self.files = files;
-        self.review.comments = comments;
-        if self.mark.is_some_and(|m| !matches!(self.rows.get(m), Some(Row::Line { .. }))) {
+        std::mem::swap(&mut self.review.comments, &mut comments);
+        if self.mark.is_some_and(|m| !matches!(self.rows.get(m), Some(Row::Line { .. } | Row::Pair { .. }))) {
             self.mark = None;
         }
+        if self.picked.as_ref().is_some_and(|id| !self.cards.iter().any(|c| c.comment.as_ref() == Some(id))) {
+            self.picked = None;
+        }
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        // Not on the room left for the margin's cards.
+        if matches!(self.rows.get(self.cursor), Some(Row::Gap)) {
+            if let Some(i) = self.rows.iter().skip(self.cursor).position(|r| !matches!(r, Row::Gap)) {
+                self.cursor += i;
+            } else if let Some(i) = self.rows[..self.cursor].iter().rposition(|r| !matches!(r, Row::Gap)) {
+                self.cursor = i;
+            }
+        }
     }
 }
 
@@ -1915,6 +2331,154 @@ mod tests {
     fn key(a: &mut App, s: &str) {
         let chord = KeyChord::parse(s).unwrap();
         let _ = a.update(Message::Key { chord, text: None, repeat: false });
+    }
+
+    /// A hunk with a removed run longer than the added one after it, and a lone added line.
+    fn uneven() -> Vec<DiffFile> {
+        use DiffLineKind::*;
+        vec![file("a.rs", vec![line(Context, "one"), line(Del, "a"), line(Del, "b"), line(Add, "A"), line(Context, "three"), line(Add, "tail")])]
+    }
+
+    #[test]
+    fn split_pairs_removed_and_added_lines_side_by_side() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        a.diff.cols = SPLIT_FROM;
+        answer(&mut a, uneven(), 1);
+        let pair = |left, right, old, new| Row::Pair { file: 0, hunk: 0, left, right, old, new };
+        assert_eq!(
+            a.diff.rows[2..],
+            [
+                pair(Some(0), Some(0), Some(10), Some(10)),
+                pair(Some(1), Some(3), Some(11), Some(11)),
+                pair(Some(2), None, Some(12), None),
+                pair(Some(4), Some(4), Some(13), Some(12)),
+                pair(None, Some(5), None, Some(13)),
+            ]
+        );
+        // One column again with `v`, or with too little room.
+        key(&mut a, "v");
+        assert!(matches!(a.diff.rows[3], Row::Line { .. }) && a.diff_json()["split"] == false);
+        key(&mut a, "v");
+        assert!(matches!(a.diff.rows[3], Row::Pair { .. }));
+        let _ = a.on_diff_msg(Msg::Event(DiffEvent::Resized { rows: 40, cols: SPLIT_FROM - 1 }));
+        assert!(matches!(a.diff.rows[3], Row::Line { .. }) && a.diff_json()["split_pref"] == true);
+    }
+
+    #[test]
+    fn a_comment_is_on_the_side_the_cursor_is_on() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        let _ = a.diff_scope(DiffScope::Agent(3));
+        a.diff.cols = SPLIT_FROM;
+        answer(&mut a, uneven(), 1);
+        // On `a │ A`, on the old side: the removed line 11.
+        a.diff.cursor = 3;
+        key(&mut a, "h");
+        assert_eq!(a.diff_json()["at"]["side"], "old");
+        key(&mut a, "c");
+        let w = a.diff.writing.as_ref().unwrap();
+        assert!(matches!(&w.on, On::Lines { old: true, anchor, .. } if anchor == "a") && w.draft.start_line == 11, "{:?}", w.on);
+        key(&mut a, "esc");
+        // The new side: added line 11. ⇧↓ takes in the line under it on that side only.
+        key(&mut a, "l");
+        key(&mut a, "shift+down");
+        key(&mut a, "c");
+        let w = a.diff.writing.as_ref().unwrap();
+        assert!(matches!(&w.on, On::Lines { old: false, anchor, .. } if anchor == "A") && (w.draft.start_line, w.draft.end_line) == (11, 11), "{:?}", w.on);
+    }
+
+    #[test]
+    fn comments_are_cards_in_the_margin_and_accepted_ones_keep_their_text() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        let _ = a.diff_scope(DiffScope::Agent(3));
+        a.diff.cols = 160;
+        answer(&mut a, uneven(), 1);
+        let on = |id: &str, line: u32, body: &str| ReviewComment { id: id.into(), path: Some("a.rs".into()), start_line: line, end_line: line, body: body.into(), author: "reviewer".into(), round: 1, ..Default::default() };
+        let reply = nib_proto::ReviewReply { id: "r1".into(), body: "done".into(), author: "agent".into() };
+        let settled = ReviewComment { resolved: true, resolved_by: "reviewer".into(), replies: vec![reply], ..on("c3", 13, "a tail") };
+        let whole = ReviewComment { id: "c4".into(), body: "overall fine".into(), author: "reviewer".into(), round: 1, ..Default::default() };
+        let _ = a.on_diff_review(3, Ok(Response::Review(Review { round: 1, since: false, comments: vec![on("c1", 10, "first"), on("c2", 11, "second"), settled, whole] })));
+        let ui = &a.diff;
+        assert!(ui.margin() > 0 && ui.split());
+        assert!(!ui.rows.iter().any(|r| matches!(r, Row::Talk { .. })));
+        let card = |id: &str| ui.cards.iter().find(|c| c.comment.as_deref() == Some(id)).unwrap().clone();
+        // On the work as a whole: at the top, with room left above the files for it.
+        let (c4, c1, c2, c3) = (card("c4"), card("c1"), card("c2"), card("c3"));
+        assert!(c4.top == 0 && ui.rows[..c4.end()].iter().all(|r| matches!(r, Row::Gap)));
+        // Beside its line; the next, on the line under, pushed below it.
+        assert!(matches!(ui.rows[c1.anchor], Row::Pair { new: Some(10), .. }) && c1.top == c1.anchor && c1.span == Some((c1.anchor, c1.anchor)));
+        assert!(c2.anchor == c1.anchor + 1 && c2.top == c1.end() + 1);
+        // Accepted: its head says by whom, and its text and the answer are all there.
+        assert!(c3.settled && c3.lines[0].1.starts_with("accepted by reviewer · c3"));
+        assert_eq!(c3.lines[1..], [(Talk::Faded, "a tail".to_string()), (Talk::Faded, "↳ agent: done".to_string())]);
+        assert!(ui.rows.len() >= c3.end());
+        // ⇧O picks the open ones in turn; x then resolves the one picked.
+        key(&mut a, "shift+o");
+        assert_eq!(a.diff.picked.as_deref(), Some("c1"));
+        key(&mut a, "shift+o");
+        assert_eq!(a.diff.picked.as_deref(), Some("c2"));
+        key(&mut a, "shift+i");
+        assert_eq!(a.diff.picked.as_deref(), Some("c1"));
+        key(&mut a, "x");
+        assert_eq!(a.pending.values().filter(|p| matches!(p, Pending::DiffReview { id: 3 })).count(), 1);
+        // A click on a card picks it; one on the code lets go.
+        let i = a.diff.cards.iter().position(|c| c.comment.as_deref() == Some("c3")).unwrap();
+        let _ = a.on_diff_msg(Msg::Event(DiffEvent::Card { card: i }));
+        assert_eq!(a.diff.picked.as_deref(), Some("c3"));
+        let _ = a.on_diff_msg(Msg::Event(DiffEvent::Click { row: c1.anchor, right: false }));
+        assert!(a.diff.picked.is_none() && a.diff.left);
+        // ⇧X leaves the accepted ones out, and says so.
+        key(&mut a, "shift+x");
+        assert!(!a.diff.cards.iter().any(|c| c.comment.as_deref() == Some("c3")));
+        assert!(a.diff.cards.iter().any(|c| c.lines.iter().any(|(_, t)| t.starts_with("1 accepted thread hidden"))));
+    }
+
+    #[test]
+    fn v_keeps_the_line_and_side_the_cursor_is_on() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        a.diff.cols = SPLIT_FROM;
+        answer(&mut a, uneven(), 1);
+        let at = |a: &App| (a.diff_json()["at"]["old"].clone(), a.diff_json()["at"]["new"].clone(), a.diff_json()["at"]["text"].clone());
+        // On `b`, the second removed line (old side), then on `three`.
+        for (row, left) in [(4, true), (5, false)] {
+            a.diff.cursor = row;
+            a.diff.left = left;
+            let before = at(&a);
+            key(&mut a, "v");
+            assert!(matches!(a.diff.rows[a.diff.cursor], Row::Line { .. }));
+            assert_eq!(at(&a), before);
+            key(&mut a, "v");
+            assert_eq!((at(&a), a.diff.left), (before, left));
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_off_the_margins_room() {
+        let mut a = app();
+        let _ = a.update(Message::Control(Command::ToggleDiff));
+        let _ = a.diff_scope(DiffScope::Agent(3));
+        a.diff.cols = 160;
+        answer(&mut a, uneven(), 1);
+        let long = (1..=30).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+        let whole = ReviewComment { id: "c1".into(), body: long.clone(), author: "reviewer".into(), round: 1, ..Default::default() };
+        let last = ReviewComment { id: "c2".into(), path: Some("a.rs".into()), start_line: 13, end_line: 13, body: long, author: "reviewer".into(), round: 1, ..Default::default() };
+        let _ = a.on_diff_review(3, Ok(Response::Review(Review { round: 1, since: false, comments: vec![whole, last] })));
+        assert!(matches!(a.diff.rows[0], Row::Gap) && matches!(a.diff.rows.last(), Some(Row::Gap)));
+        let real = |a: &App| !matches!(a.diff.rows[a.diff.cursor], Row::Gap);
+        for k in ["home", "k", "k", "end", "j", "j"] {
+            let _ = a.diff_command(match k {
+                "home" => Command::MoveDocStart,
+                "end" => Command::MoveDocEnd,
+                "k" => Command::MoveUp,
+                _ => Command::MoveDown,
+            });
+            assert!(real(&a), "after {k}: row {} {:?}", a.diff.cursor, a.diff.rows[a.diff.cursor]);
+        }
+        let _ = a.diff_command(Command::MoveDocStart);
+        assert!(matches!(a.diff.rows[a.diff.cursor], Row::File { .. }));
     }
 
     #[test]
@@ -2039,7 +2603,8 @@ mod tests {
         let mut a = app();
         let _ = a.update(Message::Control(Command::ToggleDiff));
         let _ = a.diff_scope(DiffScope::Agent(3));
-        a.diff.cols = 100;
+        // One column, comments under their lines.
+        (a.diff.cols, a.diff.split_pref) = (MARGIN_FROM - 1, false);
         answer(&mut a, two_files(), 1);
         // Not on an agent's work there is nothing to comment on; here: mark `one`, down to `2`.
         for k in ["j", "j", "shift+down", "shift+down", "c"] {
@@ -2089,7 +2654,7 @@ mod tests {
         key(&mut a, "x");
         key(&mut a, "backspace");
         assert_eq!(reviews(&a), 3);
-        // Resolved, it is one dim row.
+        // Resolved, its head says by whom (dim), and what it said is still there.
         let _ = a.on_diff_review(3, Ok(Response::Review(Review { round: 1, since: true, comments: vec![ReviewComment { resolved: true, resolved_by: "reviewer".into(), round: 1, ..c1 }] })));
         assert_eq!(talk(&a, 5).1, Talk::Settled);
         assert!(talk(&a, 5).2.starts_with("accepted by reviewer · c1 · user"), "{:?}", talk(&a, 5));
@@ -2119,7 +2684,8 @@ mod tests {
         let mut a = app();
         let _ = a.update(Message::Control(Command::ToggleDiff));
         let _ = a.diff_scope(DiffScope::Agent(3));
-        a.diff.cols = 100;
+        // One column, comments under their lines.
+        (a.diff.cols, a.diff.split_pref) = (MARGIN_FROM - 1, false);
         let _ = a.diff_work(3, AiWork { plan: Some(7), ..Default::default() });
         let _ = a.on_diff_plan(3, 7, Ok(Response::WorkPlan(Some(PLAN.into()))));
         answer(&mut a, two_files(), 1);

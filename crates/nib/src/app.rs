@@ -575,6 +575,8 @@ pub struct Init {
     pub beginner_mode: bool,
     /// `[editor] blame`.
     pub blame: bool,
+    /// `[editor] diff_split`.
+    pub diff_split: bool,
     /// Open Settings → Languages on startup (`[editor] languages_offered` not set yet).
     pub offer_languages: bool,
     pub theme_cfg: ThemeConfig,
@@ -611,6 +613,7 @@ impl App {
             line_height,
             beginner_mode,
             blame,
+            diff_split,
             offer_languages,
             theme_cfg,
             launch,
@@ -699,6 +702,7 @@ impl App {
             search: Default::default(),
             palette: None,
         };
+        app.diff_set_split(diff_split);
         app.seed_window(&window);
         app.ssh.browse_next = browse_first;
         if offer_languages && !headless {
@@ -2818,6 +2822,7 @@ mod tests {
             line_height: 1.4,
             beginner_mode: false,
             blame: true,
+            diff_split: true,
             offer_languages: false,
             theme_cfg: Default::default(),
             lsp: vec![],

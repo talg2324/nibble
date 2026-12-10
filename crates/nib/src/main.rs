@@ -282,6 +282,7 @@ fn main() -> Result<()> {
             line_height: cfg.editor.line_height,
             beginner_mode: cfg.editor.beginner_mode,
             blame: cfg.editor.blame,
+            diff_split: cfg.editor.diff_split,
             offer_languages: !cfg.editor.languages_offered,
             theme_cfg: cfg.theme.clone(),
             lsp: cfg

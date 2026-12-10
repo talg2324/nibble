@@ -359,6 +359,9 @@ pub struct EditorConfig {
     /// selection's last line.
     #[serde(default = "default_true")]
     pub blame: bool,
+    /// The review tab shows a change's old and new lines side by side (`v` there switches).
+    #[serde(default = "default_true")]
+    pub diff_split: bool,
     /// Settings → Languages was shown once on startup (set when it closes).
     #[serde(default)]
     pub languages_offered: bool,
@@ -394,6 +397,7 @@ impl Default for EditorConfig {
             line_height: default_line_height(),
             beginner_mode: false,
             blame: true,
+            diff_split: true,
             languages_offered: false,
         }
     }
@@ -1004,6 +1008,14 @@ impl Config {
                 set_or_default(doc, "ai", "model", model.map(toml_edit::value));
             }
             set_or_default(doc, "ai", "pick_model", (!pick_model).then(|| toml_edit::value(false)));
+            Ok(())
+        })
+    }
+
+    /// Write `[editor] diff_split` (only when off, the default being on).
+    pub fn save_diff_split(on: bool) -> anyhow::Result<PathBuf> {
+        Self::edit(|doc| {
+            set_or_default(doc, "editor", "diff_split", (!on).then(|| toml_edit::value(false)));
             Ok(())
         })
     }

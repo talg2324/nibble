@@ -13,6 +13,7 @@
 # line_height = 1.4
 # beginner_mode = false    # shortcut cheat sheet on the right
 # blame = true             # selecting code shows who last committed it, when, and the commit
+# diff_split = true        # the review tab shows old and new lines side by side (v switches)
 
 [window]
 # width = 1200             # logical pixels; also Settings > Appearance > Window

@@ -804,6 +804,7 @@ impl App {
         };
         self.beginner = cfg.editor.beginner_mode;
         self.blame.on = cfg.editor.blame;
+        self.diff_set_split(cfg.editor.diff_split);
         // Tab width: the open files too (what they hold stays as typed).
         self.tab_width = cfg.editor.tab_width;
         for t in &mut self.tabs {
