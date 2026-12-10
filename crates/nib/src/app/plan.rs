@@ -6,12 +6,12 @@
 //! Comments are on the plan's source lines (`comment`), so what goes back to the agent quotes
 //! the exact text it wrote.
 
-use super::code::{Links, MarkdownViewer};
-use super::comment::{self, Comment, Comments};
+use super::code::{DiffMarks, Links, MarkdownViewer};
+use super::comment::{self, Comment, Comments, GONE};
 use super::Message;
 use crate::math;
 use iced::advanced::widget::{operate, operation, Id as WidgetId, Operation};
-use iced::widget::{column, container, markdown, mouse_area, row, text};
+use iced::widget::{column, container, markdown, mouse_area, row, space, stack, text};
 use iced::{Border, Color, Element, Length, Padding, Rectangle, Task, Vector};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde_json::{json, Value};
@@ -29,7 +29,29 @@ pub struct Row {
     /// Its math and Mermaid diagrams, typeset (`crate::math`): a diagram is one row, so it is
     /// commented on whole.
     math: math::Formulas,
+    /// What became of it since the version before (`since`).
+    mark: Mark,
 }
+
+/// What became of a row since the version of the plan before (`Plan::since`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mark {
+    #[default]
+    Same,
+    /// Changed: the words put in and taken out are marked in it, where they can be (not in
+    /// code blocks, tables or math).
+    Words,
+    /// New, all of it.
+    Whole,
+    /// A row of the version before that is gone, drawn where it was. Its lines are that
+    /// version's, past `GONE`, so comments on it are told apart.
+    Gone,
+}
+
+/// Where the words a revision put in or took out link to in a row's Markdown, so the viewer
+/// draws them as marks (`DiffMarks`).
+pub const ADDED: &str = "nib-plan:added";
+pub const REMOVED: &str = "nib-plan:removed";
 
 /// What became of a plan the user was asked to approve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,11 +88,8 @@ pub struct Plan {
     /// Drawn whole; otherwise just its title (a plan that has been answered).
     pub open: bool,
     pub outcome: Option<Outcome>,
-    /// Against the version before it (`since`): the rows new or changed in this one.
-    changed: Vec<bool>,
-    /// The rows of the version before that are gone: the start of each (on one line), under
-    /// the row of this one they were after (`None`: before the first).
-    removed: Vec<(Option<usize>, String)>,
+    /// The version before it (`since`), whose rows that are gone are among `rows`.
+    old: String,
 }
 
 /// What the plan's view publishes.
@@ -89,25 +108,15 @@ pub enum PlanMsg {
 
 impl Plan {
     pub fn new(text: &str) -> Self {
-        let rows = split(text)
-            .into_iter()
-            .map(|p| {
-                let src = p.source(text);
-                let (md, math) = if math::maybe(&src) {
-                    let m = math::prepare(&src);
-                    (markdown::Content::parse(&m.md), m.formulas)
-                } else {
-                    (markdown::Content::parse(&src), math::Formulas::default())
-                };
-                Row { start_line: p.start_line, end_line: p.end_line, depth: p.depth, md, math }
-            })
-            .collect();
-        Plan { text: text.to_string(), rows, comments: Comments::default(), sel: None, home: None, back: None, open: true, outcome: None, changed: vec![], removed: vec![] }
+        let rows = split(text).iter().map(|p| Row::new(text, p, 0, Mark::Same)).collect();
+        Plan { text: text.to_string(), rows, comments: Comments::default(), sel: None, home: None, back: None, open: true, outcome: None, old: String::new() }
     }
 
     /// Mark what changed since `old`, the version of it the user saw last: the rows new or
-    /// changed in this one, and where rows of that one were dropped. Rows are matched whole
-    /// (their Markdown, whitespace aside), in order, so a row moved elsewhere counts as changed.
+    /// changed in this one, and the rows of that one that are gone, put back where they were.
+    /// Rows are matched whole (their Markdown, whitespace aside), in order, so a row moved
+    /// elsewhere counts as changed. A changed row is held against the row it rewords, word by
+    /// word, and the words put in and taken out are marked in it.
     pub fn since(&mut self, old: &str) {
         // An item inserted renumbers the ones after it: their numbers are not what changed.
         let key = |md: &str, p: &Part| {
@@ -119,8 +128,9 @@ impl Plan {
             };
             src.split_whitespace().collect::<Vec<_>>().join(" ")
         };
-        let a: Vec<String> = split(old).iter().map(|p| key(old, p)).collect();
-        let b: Vec<String> = split(&self.text).iter().map(|p| key(&self.text, p)).collect();
+        let (old_parts, new_parts) = (split(old), split(&self.text));
+        let a: Vec<String> = old_parts.iter().map(|p| key(old, p)).collect();
+        let b: Vec<String> = new_parts.iter().map(|p| key(&self.text, p)).collect();
         // Longest common subsequence, from the end: `lcs[i][j]` for `a[i..]` and `b[j..]`.
         let (n, m) = (a.len(), b.len());
         let mut lcs = vec![vec![0u32; m + 1]; n + 1];
@@ -129,28 +139,36 @@ impl Plan {
                 lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
             }
         }
-        let (mut changed, mut removed) = (vec![true; m], vec![]);
-        let shown = |key: &str| key.chars().take(120).collect::<String>();
         // Between two rows kept: the old rows dropped there, and the new ones put there. A row
-        // reworded is a change, not a removal: a dropped row that most of the words of a row
-        // put in its place are from is not told, nor one moved elsewhere.
-        let like = |x: &str, y: &str| {
+        // put in where one was dropped that it has most of the words of rewords it; the
+        // dropped row is not shown, nor one moved elsewhere.
+        let shared = |x: &str, y: &str| {
             let (x, y): (HashSet<&str>, HashSet<&str>) = (x.split(' ').collect(), y.split(' ').collect());
-            2 * x.intersection(&y).count() >= x.len().max(y.len())
+            (x.intersection(&y).count(), x.len().max(y.len()))
         };
+        let like = |x: &str, y: &str| {
+            let (both, most) = shared(x, y);
+            2 * both >= most
+        };
+        let mut kept = vec![false; m];
+        let mut rewords: Vec<Option<usize>> = vec![None; m];
+        let mut dropped: Vec<(Option<usize>, usize)> = vec![];
         let (mut gone, mut put): (Vec<(Option<usize>, usize)>, Vec<usize>) = (vec![], vec![]);
         let (mut i, mut j) = (0, 0);
         loop {
-            let kept = i < n && j < m && a[i] == b[j];
-            if kept || (i == n && j == m) {
-                removed.extend(gone.drain(..).filter(|&(_, o)| !b.contains(&a[o]) && !put.iter().any(|&k| like(&a[o], &b[k]))).map(|(at, o)| (at, shown(&a[o]))));
+            let same = i < n && j < m && a[i] == b[j];
+            if same || (i == n && j == m) {
+                for &k in &put {
+                    rewords[k] = gone.iter().map(|&(_, o)| o).filter(|&o| like(&a[o], &b[k])).max_by_key(|&o| shared(&a[o], &b[k]).0);
+                }
+                dropped.extend(gone.drain(..).filter(|&(_, o)| !b.contains(&a[o]) && !put.iter().any(|&k| like(&a[o], &b[k]))));
                 put.clear();
             }
             if i == n && j == m {
                 break;
             }
-            if kept {
-                changed[j] = false;
+            if same {
+                kept[j] = true;
                 (i, j) = (i + 1, j + 1);
             } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
                 put.push(j);
@@ -160,19 +178,39 @@ impl Plan {
                 i += 1;
             }
         }
-        self.changed = changed;
-        self.removed = removed;
+        let was = |o: usize| Row::new(old, &old_parts[o], GONE, Mark::Gone);
+        let mut rows: Vec<Row> = dropped.iter().filter(|(at, _)| at.is_none()).map(|&(_, o)| was(o)).collect();
+        for (j, mut r) in std::mem::take(&mut self.rows).into_iter().enumerate() {
+            if !kept[j] {
+                let src = new_parts[j].source(&self.text);
+                r.mark = match rewords[j] {
+                    // Marked word by word: only its words are lit.
+                    Some(o) if wordy(&src) => {
+                        r.md = markdown::Content::parse(&marked(&old_parts[o].source(old), &src));
+                        Mark::Words
+                    }
+                    // A new code block, table or diagram is not lit whole either: a bar says it changed.
+                    None if wordy(&src) => Mark::Whole,
+                    _ => Mark::Words,
+                };
+            }
+            rows.push(r);
+            rows.extend(dropped.iter().filter(|(at, _)| *at == Some(j)).map(|&(_, o)| was(o)));
+        }
+        self.rows = rows;
+        self.old = old.to_string();
     }
 
     /// How many rows are new or changed since the version before (`since`).
     pub fn changes(&self) -> usize {
-        self.changed.iter().filter(|c| **c).count()
+        self.rows.iter().filter(|r| matches!(r.mark, Mark::Words | Mark::Whole)).count()
     }
 
     /// Rows of the version before were dropped (`since`).
     pub fn has_removed(&self) -> bool {
-        !self.removed.is_empty()
+        self.rows.iter().any(|r| r.mark == Mark::Gone)
     }
+
 
     /// Its first heading, or its first line: what it is called.
     pub fn title(&self) -> &str {
@@ -229,8 +267,8 @@ impl Plan {
     /// last row.
     pub fn save(&mut self) {
         self.settle();
-        let text = &self.text;
-        self.comments.save(|s, e| lines_of(text, s, e));
+        let (text, old) = (&self.text, &self.old);
+        self.comments.save(|s, e| lines_in(text, old, s, e));
     }
 
     /// Drop the comment being written; the arrows go on from its last row.
@@ -255,10 +293,14 @@ impl Plan {
             return;
         }
         let at = |i: usize| (i as isize + by).clamp(0, n as isize - 1) as usize;
+        // A pick or a comment takes in rows of one version only: it stops where the rows of
+        // this one meet those gone from the one before.
+        let gone = |i: usize| self.rows[i].mark == Mark::Gone;
+        let grow = |i: usize| Some(at(i)).filter(|&t| gone(t) == gone(i)).unwrap_or(i);
         if let Some(d) = &self.comments.draft {
             if more {
                 let edge = if by < 0 { d.start_line } else { d.end_line };
-                let Some((s, e)) = self.row_of(edge).and_then(|i| self.span(at(i), at(i))) else { return };
+                let Some((s, e)) = self.row_of(edge).and_then(|i| self.span(grow(i), grow(i))) else { return };
                 self.comments.draft.as_mut().unwrap().extend(s, e);
             }
             return;
@@ -272,7 +314,7 @@ impl Plan {
                 };
                 (first, first)
             }
-            Some((from, to)) if more => (from, at(to)),
+            Some((from, to)) if more => (from, grow(to)),
             Some((_, to)) => (at(to), at(to)),
         });
     }
@@ -283,8 +325,8 @@ impl Plan {
         let Some((a, b)) = self.sel else { return false };
         let Some((s, e)) = self.span(a, b) else { return false };
         let Some(id) = self.comments.list().iter().find(|c| a == b && c.start_line <= s && e <= c.end_line).map(|c| c.id.clone()) else { return self.write() };
-        let text = &self.text;
-        self.comments.edit(&id, |s, e| lines_of(text, s, e));
+        let (text, old) = (&self.text, &self.old);
+        self.comments.edit(&id, |s, e| lines_in(text, old, s, e));
         self.back = Some(b);
         self.sel = None;
         true
@@ -313,7 +355,7 @@ impl Plan {
         self.comments.draft.as_ref()?;
         self.settle();
         let d = self.comments.draft.take().filter(|d| !d.blank())?;
-        Some((d.start_line, d.end_line, lines_of(&self.text, d.start_line, d.end_line), d.body.as_str().trim().to_string()))
+        Some((d.start_line, d.end_line, lines_in(&self.text, &self.old, d.start_line, d.end_line), d.body.as_str().trim().to_string()))
     }
 
     /// Show `list` as the filed comments (nibdiff: those of the agent's review that are on the
@@ -370,14 +412,180 @@ impl Plan {
         v["outcome"] = json!(self.outcome.map(Outcome::word));
         v["rows"] = json!(self.rows.iter().map(|r| json!([r.start_line, r.end_line])).collect::<Vec<_>>());
         v["selected"] = json!(self.picked());
-        v["changed"] = json!(self.changed.iter().enumerate().filter(|(_, c)| **c).map(|(i, _)| i).collect::<Vec<_>>());
-        v["removed"] = json!(self.removed.iter().map(|(_, l)| l).collect::<Vec<_>>());
+        let rows = |pick: fn(Mark) -> bool| self.rows.iter().enumerate().filter(|(_, r)| pick(r.mark)).map(|(i, _)| i).collect::<Vec<_>>();
+        v["changed"] = json!(rows(|m| matches!(m, Mark::Words | Mark::Whole)));
+        v["reworded"] = json!(rows(|m| m == Mark::Words));
+        // Rows of the version before that are gone: their lines there, and how they start.
+        v["removed"] = json!(self
+            .rows
+            .iter()
+            .filter(|r| r.mark == Mark::Gone)
+            .map(|r| {
+                let words = lines_in(&self.text, &self.old, r.start_line, r.end_line).split_whitespace().collect::<Vec<_>>().join(" ");
+                json!({ "rows": [r.start_line - GONE, r.end_line - GONE], "text": words.chars().take(120).collect::<String>() })
+            })
+            .collect::<Vec<_>>());
         v
+    }
+}
+
+/// The text of lines `start..=end`: of the plan, or (past `GONE`) of the version before it.
+fn lines_in(text: &str, old: &str, start: u32, end: u32) -> String {
+    match start.checked_sub(GONE) {
+        Some(s) => lines_of(old, s, end.saturating_sub(GONE)),
+        None => lines_of(text, start, end),
     }
 }
 
 fn lines_of(text: &str, start: u32, end: u32) -> String {
     text.lines().skip(start.saturating_sub(1) as usize).take((end + 1).saturating_sub(start) as usize).collect::<Vec<_>>().join("\n")
+}
+
+impl Row {
+    /// Part `p` of `text`, its lines moved on by `base` (`GONE` for a version before).
+    fn new(text: &str, p: &Part, base: u32, mark: Mark) -> Row {
+        let src = p.source(text);
+        let (md, math) = if math::maybe(&src) {
+            let m = math::prepare(&src);
+            (markdown::Content::parse(&m.md), m.formulas)
+        } else {
+            (markdown::Content::parse(&src), math::Formulas::default())
+        };
+        Row { start_line: p.start_line + base, end_line: p.end_line + base, depth: p.depth, md, math, mark }
+    }
+}
+
+const MD: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
+
+/// A row whose words can be marked: prose (a heading, a paragraph, a list item), not a code
+/// block, a table or a row with math or a diagram in it.
+fn wordy(src: &str) -> bool {
+    let prose = Parser::new_ext(src, MD).find_map(|e| match e {
+        Event::Start(Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock) => Some(false),
+        Event::Start(_) => Some(true),
+        _ => None,
+    });
+    prose.unwrap_or(false) && math::prepare(src).formulas.is_empty()
+}
+
+/// The words of a row's Markdown: where each is in it, and whether a mark can be put around it.
+/// Inline code and a link are a word each (a link cannot be marked: links do not nest); what is
+/// in a code block, a table or HTML is left out.
+fn words(src: &str) -> Vec<(Range<usize>, bool)> {
+    let mut out = vec![];
+    let (mut skip, mut link) = (0usize, 0usize);
+    for (event, r) in Parser::new_ext(src, MD).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock) => skip += 1,
+            Event::End(pulldown_cmark::TagEnd::CodeBlock | pulldown_cmark::TagEnd::Table | pulldown_cmark::TagEnd::HtmlBlock) => skip = skip.saturating_sub(1),
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                if skip == 0 && link == 0 {
+                    out.push((r, false));
+                }
+                link += 1;
+            }
+            Event::End(pulldown_cmark::TagEnd::Link | pulldown_cmark::TagEnd::Image) => link = link.saturating_sub(1),
+            Event::Code(_) if skip == 0 && link == 0 => out.push((r, true)),
+            Event::Text(_) if skip == 0 && link == 0 => {
+                let t = &src[r.clone()];
+                let mut at = 0;
+                for w in t.split_whitespace() {
+                    let s = at + t[at..].find(w).unwrap_or(0);
+                    out.push((r.start + s..r.start + s + w.len(), true));
+                    at = s + w.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `new`, a row that rewords `old`, with the words it put in marked (a link to `ADDED`) and those
+/// it took out put back where they were, marked (a link to `REMOVED`, struck through).
+fn marked(old: &str, new: &str) -> String {
+    let (a, b) = (words(old), words(new));
+    let (wa, wb): (Vec<&str>, Vec<&str>) = (a.iter().map(|(r, _)| &old[r.clone()]).collect(), b.iter().map(|(r, _)| &new[r.clone()]).collect());
+    let (n, m) = (wa.len(), wb.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if wa[i] == wb[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    // What goes in where: (offset in `new`, order at that offset, text). At one offset a mark
+    // closes first, then the words taken out are put back, then a mark opens.
+    let mut edits: Vec<(usize, u8, String)> = vec![];
+    // Between two words kept: the words taken out there (of `old`) and put in (of `new`), and
+    // the first word of `new` after the last one kept.
+    let mut gap = |taken: &[usize], put: &[usize], start: usize| {
+        if let (Some(&first), Some(&last)) = (taken.first(), taken.last()) {
+            // As they were written, but with no links in them: links do not nest.
+            let mut words = String::new();
+            for i in first..=last {
+                let (r, _) = &a[i];
+                if i > first && !old[a[i - 1].0.end..r.start].is_empty() {
+                    words.push(' ');
+                }
+                let w = &old[r.clone()];
+                if w.starts_with('`') { words.push_str(w) } else { words.push_str(&w.replace('[', "\\[").replace(']', "\\]")) }
+            }
+            let mark = format!("[~~{words}~~]({REMOVED})");
+            match start.checked_sub(1) {
+                Some(k) => edits.push((b[k].0.end, 1, format!(" {mark}"))),
+                None => edits.push((b.first().map_or(new.len(), |w| w.0.start), 1, format!("{mark} "))),
+            }
+        }
+        // One mark around each run of words put in that are only spaces apart.
+        let mut run: Option<Range<usize>> = None;
+        let close = |run: Option<Range<usize>>, edits: &mut Vec<(usize, u8, String)>| {
+            if let Some(r) = run {
+                edits.extend([(r.start, 2, "[".to_string()), (r.end, 0, format!("]({ADDED})"))]);
+            }
+        };
+        for &k in put {
+            let (r, ok) = &b[k];
+            if !ok {
+                close(run.take(), &mut edits);
+                continue;
+            }
+            run = match run.take() {
+                Some(o) if new[o.end..r.start].trim().is_empty() => Some(o.start..r.end),
+                o => {
+                    close(o, &mut edits);
+                    Some(r.clone())
+                }
+            };
+        }
+        close(run, &mut edits);
+    };
+    let (mut taken, mut put): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let (mut i, mut j, mut start) = (0, 0, 0);
+    while i < n || j < m {
+        if i < n && j < m && wa[i] == wb[j] {
+            gap(&taken, &put, start);
+            (taken, put) = (vec![], vec![]);
+            (i, j) = (i + 1, j + 1);
+            start = j;
+        } else if j < m && (i == n || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            put.push(j);
+            j += 1;
+        } else {
+            taken.push(i);
+            i += 1;
+        }
+    }
+    gap(&taken, &put, start);
+    edits.sort_by_key(|(at, order, _)| (*at, *order));
+    let mut out = String::with_capacity(new.len() + edits.len() * 20);
+    let mut from = 0;
+    for (at, _, s) in edits {
+        out.push_str(&new[from..at]);
+        out.push_str(&s);
+        from = at;
+    }
+    out.push_str(&new[from..]);
+    out
 }
 
 /// Where a row is in the plan's source.
@@ -476,12 +684,15 @@ pub struct Look {
     pub mono: iced::Font,
     /// Rows picked, or in the comment being written.
     pub lit: Color,
-    /// Rows changed since the version before, and the marks where rows were dropped.
+    /// Rows changed since the version before: their bar, the tint on new ones, the mark behind
+    /// the words put in.
     pub changed: Color,
     /// How long the mouse rests on a diagram before it is shown bigger.
     pub zoom: std::time::Duration,
     /// The frame on a diagram's node that can be clicked.
     pub accent: Color,
+    /// What the plan is drawn on: laid over a row gone from the version before, to fade it.
+    pub veil: Color,
 }
 
 impl Look {
@@ -500,6 +711,8 @@ impl Look {
             changed: th.warn,
             zoom,
             accent: th.accent,
+            // The plan's card: the panel colour at a third, over the background.
+            veil: Color { r: th.background.r * 0.65 + th.panel.r * 0.35, g: th.background.g * 0.65 + th.panel.g * 0.35, b: th.background.b * 0.65 + th.panel.b * 0.35, a: 1.0 },
         }
     }
 }
@@ -516,41 +729,39 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
     let draft = plan.comments.draft.as_ref().filter(|_| live);
     let sel = plan.sel.filter(|_| live).map(|(a, b)| (a.min(b), a.max(b)));
     let mut col = column![];
-    // Where rows of the version before were dropped: a dim line for each, in their place.
-    let gone = |after: Option<usize>| {
-        let mut out = column![].spacing(1);
-        for (_, first) in plan.removed.iter().filter(|(a, _)| *a == after) {
-            let mark = container(text("−").size(c.size + 1.0).color(look.changed)).width(Length::Fixed(14.0));
-            let what = container(text(format!("removed: {first}")).size(c.size).color(Color { a: 0.8, ..look.changed }).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true);
-            out = out.push(row![mark, what].spacing(4));
-        }
-        container(out).padding(Padding { top: 2.0, ..Padding::ZERO })
-    };
-    if plan.removed.iter().any(|(a, _)| a.is_none()) {
-        col = col.push(gone(None));
-    }
     let mut last_item = false;
     for (i, r) in plan.rows.iter().enumerate() {
         let in_draft = draft.is_some_and(|d| d.start_line <= r.start_line && r.end_line <= d.end_line);
         let picked = sel.is_some_and(|(a, z)| (a..=z).contains(&i));
         let commented = plan.comments.covers(r.start_line);
-        let changed = plan.changed.get(i).copied().unwrap_or(false);
         // The gutter: a bar on the rows picked, a thinner one where comments are, a yellow one
-        // on rows changed since the version before.
-        let (mark, color) = match () {
+        // on rows changed since the version before, a dim one on rows gone from it.
+        let (mark, color) = match r.mark {
             _ if picked || in_draft => ("▌", c.accent),
             _ if commented => ("▏", Color { a: 0.7, ..c.accent }),
-            _ if changed => ("▌", look.changed),
-            _ => ("", c.dim),
+            Mark::Words | Mark::Whole => ("▌", look.changed),
+            Mark::Gone => ("▌", Color { a: 0.5, ..c.dim }),
+            Mark::Same => ("", c.dim),
         };
         let gutter = container(text(mark).size(c.size + 3.0).color(color)).width(Length::Fixed(14.0));
         let links = links.map(|(paths, on)| Links { paths, on, accent: look.accent });
-        let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: Some(&r.math), images: None, blocks: None, zoom: Some(look.zoom), links };
+        let gone = r.mark == Mark::Gone;
+        // A row gone is faded whole (below), so its words are only struck.
+        let removed = if gone { c.fg } else { Color { a: 0.45, ..c.fg } };
+        let diff = Some(DiffMarks { added: Color { a: 0.3, ..look.changed }, removed, gone });
+        let viewer = MarkdownViewer { font: look.mono, size: c.size + 1.0, color: c.fg, math: Some(&r.math), images: None, blocks: None, zoom: Some(look.zoom), links, diff };
         let body = container(markdown::view_with(r.md.items(), look.markdown, &viewer)).padding(Padding { left: r.depth.saturating_sub(1) as f32 * 22.0, ..Padding::ZERO }).width(Length::Fill);
+        // Faded whole, code blocks and diagrams too: a veil in the colour behind it.
+        let veil = look.veil;
+        let body: Element<'a, Message> = if gone {
+            stack![body, container(space()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style { background: Some(Color { a: 0.55, ..veil }.into()), ..Default::default() })].into()
+        } else {
+            body.into()
+        };
         let tint = if picked || in_draft {
             Some(look.lit)
         } else {
-            changed.then_some(Color { a: 0.14, ..look.changed })
+            (r.mark == Mark::Whole).then_some(Color { a: 0.14, ..look.changed })
         };
         // Items of one list sit close together; anything else gets room above it.
         let item = r.depth > 0;
@@ -573,10 +784,6 @@ pub fn view<'a>(plan: &'a Plan, look: &Look, live: bool, on: impl Fn(PlanMsg) ->
         }
         if let Some(d) = draft.filter(|d| d.end_line == r.end_line) {
             col = col.push(container(indent(comment::view::draft(d, c, on(PlanMsg::Save), on(PlanMsg::Cancel)))).id(DRAFT_ID));
-            last_item = false;
-        }
-        if plan.removed.iter().any(|(a, _)| *a == Some(i)) {
-            col = col.push(gone(Some(i)));
             last_item = false;
         }
     }
@@ -763,8 +970,12 @@ mod tests {
         let new = "# Cache the fetches\n\nWhy: it is slow.  Very\nslow.\n\n1. Add a cache\n   with no size cap\n   - keyed by URL\n2. Use it in `fetch()`\n3. Test it\n";
         let mut p = Plan::new(new);
         p.since(PLAN);
-        assert_eq!(p.json()["changed"], json!([2, 5]), "the reworded item and the new one; whitespace is not a change");
-        assert_eq!(p.removed, [(Some(5), "```rust let x = 1; ```".to_string())], "the dropped block, where it was");
+        let marks: Vec<Mark> = p.rows.iter().map(|r| r.mark).collect();
+        use Mark::*;
+        assert_eq!(marks, [Same, Same, Words, Same, Same, Whole, Gone], "whitespace is not a change; the dropped block is back where it was");
+        assert_eq!(p.json()["changed"], json!([2, 5]));
+        assert_eq!(p.json()["reworded"], json!([2]), "the reworded item is marked word by word; the new one whole");
+        assert_eq!(p.json()["removed"], json!([{ "rows": [11, 13], "text": "```rust let x = 1; ```" }]));
         // An item put in renumbers those after it: they are not changed.
         let mut p = Plan::new("1. a\n2. new\n3. b\n");
         p.since("1. a\n2. b\n");
@@ -772,15 +983,57 @@ mod tests {
         // Rows moved: whichever order is kept, the one that moved is marked.
         let mut p = Plan::new("- b\n- a\n");
         p.since("- a\n- b\n");
-        assert_eq!((p.changes(), p.removed.len()), (1, 0), "moved is changed, not removed");
-        // A row replaced by one about something else: changed, and the old one told as removed.
+        assert_eq!((p.changes(), p.has_removed()), (1, false), "moved is changed, not removed");
+        // A row replaced by one about something else: new, and the old one back as gone.
         let mut p = Plan::new("x\n\nnew words here\n\nz\n");
         p.since("x\n\nold text there\n\nz\n");
-        assert_eq!((p.changes(), p.removed.clone()), (1, vec![(Some(1), "old text there".to_string())]));
+        assert_eq!(p.rows.iter().map(|r| r.mark).collect::<Vec<_>>(), [Same, Whole, Gone, Same]);
         // A first row dropped goes before everything.
         let mut p = Plan::new("b\n");
         p.since("a\n\nb\n");
-        assert_eq!((p.changes(), p.removed.clone()), (0, vec![(None, "a".to_string())]));
+        assert_eq!(p.rows.iter().map(|r| r.mark).collect::<Vec<_>>(), [Gone, Same]);
+        // A new diagram is not lit whole: only its bar says it is new.
+        let mut p = Plan::new("x\n\n```mermaid\nflowchart LR\n  A --> B\n```\n");
+        p.since("x\n");
+        assert_eq!(p.rows.iter().map(|r| r.mark).collect::<Vec<_>>(), [Same, Words]);
+    }
+
+    #[test]
+    fn a_reworded_row_marks_only_the_words_put_in_and_taken_out() {
+        let (put, took) = (|w: &str| format!("[{w}]({ADDED})"), |w: &str| format!("[~~{w}~~]({REMOVED})"));
+        assert_eq!(marked("1. Add a cache\nwith a size cap", "1. Add a cache\nwith no size cap"), format!("1. Add a cache\nwith {} {} size cap", took("a"), put("no")));
+        // In bold, beside inline code and links: the marks never split them.
+        assert_eq!(marked("**Sign-off** with 6 comments", "**Sign-off** with 6 threads"), format!("**Sign-off** with 6 {} {}", took("comments"), put("threads")));
+        assert_eq!(
+            marked("Use `fetch()` and [docs](http://x) now", "Use `get()` and [docs](http://x) later"),
+            format!("Use {} {} and [docs](http://x) {} {}", took("`fetch()`"), put("`get()`"), took("now"), put("later"))
+        );
+        // Words put in side by side are one mark; words taken out first go before the rest.
+        assert_eq!(marked("a b", "a x y b"), format!("a {} b", put("x y")));
+        assert_eq!(marked("old a", "a"), format!("{} a", took("old")));
+        // A link taken out is put back as its text, not as a link inside the mark.
+        assert_eq!(marked("see [docs](http://x) here", "see here"), format!("see {} here", took("\\[docs\\](http://x)")));
+        assert!(wordy("- an item") && wordy("## A heading") && !wordy("```rust\nx\n```") && !wordy("| a |\n|---|\n| b |") && !wordy("so $x^2$ it is"));
+    }
+
+    #[test]
+    fn a_row_gone_from_the_version_before_can_be_commented_on() {
+        let mut p = Plan::new("x\n\nnew words here\n\nz\n");
+        p.since("x\n\nold text there\n\nz\n");
+        // ⇧↓ from the new row stops at the gone one; plain ↓ goes onto it.
+        p.update(PlanMsg::Row(1));
+        p.step(1, true);
+        assert_eq!(p.sel, Some((1, 1)), "a pick holds rows of one version only");
+        p.step(1, false);
+        assert_eq!(p.sel, Some((2, 2)));
+        assert!(p.write());
+        p.comments.draft.as_mut().unwrap().insert("keep this");
+        p.save();
+        let c = &p.comments.list()[0];
+        assert_eq!((c.anchor.as_str(), c.lines()), ("old text there", "lines you removed (line 3 of your previous version)".to_string()));
+        assert!(p.feedback("").contains("On lines you removed (line 3 of your previous version):\n> old text there\nkeep this\n"));
+        // It shows under the gone row, not under line 3 of this version.
+        assert!(p.comments.ending_at(3).next().is_none() && p.comments.ending_at(GONE + 3).next().is_some());
     }
 
     #[test]

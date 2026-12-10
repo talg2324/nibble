@@ -2132,6 +2132,7 @@ impl App {
                         blocks: Some(Blocks::new(&ai.feed_sel, shown, i, sel_bg)),
                         zoom: Some(self.ai.image_zoom_delay),
                         links: None,
+                        diff: None,
                     };
                     // Outlined, on the feed's own background: the reply stands apart from the steps
                     // around it without competing with the user's filled bubble.

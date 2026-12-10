@@ -653,7 +653,7 @@ impl App {
         style.inline_code_font = self.face.font;
         style.code_block_font = self.face.font;
         let settings = markdown::Settings::with_text_size(self.face.size.min(14.0), style);
-        let viewer = MarkdownViewer { font: self.face.font, size: self.face.size, color: th.foreground, math: None, images: None, blocks: None, zoom: None, links: None };
+        let viewer = MarkdownViewer { font: self.face.font, size: self.face.size, color: th.foreground, math: None, images: None, blocks: None, zoom: None, links: None, diff: None };
         let body = markdown::view_with(s.content.items(), settings, &viewer);
         let (panel, border, fg) = (th.panel, th.divider, th.foreground);
 
@@ -778,6 +778,52 @@ pub(super) struct MarkdownViewer<'m> {
     /// set (the files with changes), what a click sends (the path and symbol), and the colour
     /// of the frame on the one the mouse is on.
     pub links: Option<Links<'m>>,
+    /// How a revised plan's changes are marked in its text (`plan::view`); `None`: not at all.
+    pub diff: Option<DiffMarks>,
+}
+
+/// How the words a revised plan put in or took out are drawn (`MarkdownViewer::diff`). They
+/// come as links to `plan::ADDED` / `plan::REMOVED`, which are drawn as marks, not links.
+#[derive(Clone, Copy)]
+pub(super) struct DiffMarks {
+    /// Behind the words put in.
+    pub added: Color,
+    /// The words taken out, struck through.
+    pub removed: Color,
+    /// All of it was taken out (a row of the version before that is gone).
+    pub gone: bool,
+}
+
+impl DiffMarks {
+    fn apply(self, spans: &[iced::widget::text::Span<'static, markdown::Uri>], style: &markdown::Style) -> Vec<iced::widget::text::Span<'static, markdown::Uri>> {
+        let strike = |s: &mut iced::widget::text::Span<'static, markdown::Uri>| {
+            s.strikethrough = true;
+            s.color = Some(self.removed);
+        };
+        spans
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                match s.link.as_deref() {
+                    Some(super::plan::ADDED) => {
+                        s.link = None;
+                        s.underline = false;
+                        // Drawn as what it is, not as a link: inline code in its colour, prose in the text's.
+                        s.color = (s.font == Some(style.inline_code_font)).then_some(style.inline_code_color);
+                        s.highlight = Some(iced::advanced::text::Highlight { background: self.added.into(), border: Border { radius: 2.0.into(), ..Border::default() } });
+                    }
+                    Some(super::plan::REMOVED) => {
+                        s.link = None;
+                        s.underline = false;
+                        strike(&mut s);
+                    }
+                    _ if self.gone => strike(&mut s),
+                    _ => {}
+                }
+                s
+            })
+            .collect()
+    }
 }
 
 /// Which code nodes of a diagram can be clicked, and what a click sends (`MarkdownViewer`).
@@ -798,6 +844,11 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer<'a> {
 
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> Element<'a, Message> {
         let spans = text.spans(settings.style);
+        if let Some(d) = self.diff {
+            let spans = d.apply(&spans, &settings.style);
+            return math::rich(&spans, self.math, settings.text_size.0, self.color, Self::on_link_click)
+                .unwrap_or_else(|| rich_text(spans).size(settings.text_size).on_link_click(Self::on_link_click).into());
+        }
         let with_math = math::rich(&spans, self.math, settings.text_size.0, self.color, Self::on_link_click);
         match (&self.blocks, with_math) {
             (Some(b), Some(m)) => {
@@ -811,7 +862,6 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer<'a> {
     }
 
     fn heading(&self, settings: markdown::Settings, level: &'a markdown::HeadingLevel, text: &'a markdown::Text, index: usize) -> Element<'a, Message> {
-        let Some(b) = &self.blocks else { return markdown::heading(settings, level, text, index, Self::on_link_click) };
         use markdown::HeadingLevel as H;
         let size = match level {
             H::H1 => settings.h1_size,
@@ -823,6 +873,13 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer<'a> {
         };
         // As iced's own heading: a little room above, but not at the very top.
         let top = if index > 0 { settings.text_size.0 / 2.0 } else { 0.0 };
+        if let Some(d) = self.diff {
+            let spans = d.apply(&text.spans(settings.style), &settings.style);
+            return container(rich_text(spans).size(size).on_link_click(Self::on_link_click))
+                .padding(iced::Padding { top, ..iced::Padding::ZERO })
+                .into();
+        }
+        let Some(b) = &self.blocks else { return markdown::heading(settings, level, text, index, Self::on_link_click) };
         container(b.block(&text.spans(settings.style), false).size(size.0)).padding(iced::Padding { top, ..iced::Padding::ZERO }).into()
     }
 

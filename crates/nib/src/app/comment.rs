@@ -55,8 +55,15 @@ impl Comment {
     }
 }
 
-/// `line 4`, `lines 4–6`.
+/// Lines from here on are not of the text but of the version of it before (a revised plan's rows
+/// that are gone, `plan::Mark::Gone`): line `GONE + 4` is its line 4.
+pub const GONE: u32 = 1 << 24;
+
+/// `line 4`, `lines 4–6`; past `GONE`, `lines you removed (line 4 of your previous version)`.
 pub fn lines_label(start: u32, end: u32) -> String {
+    if start > GONE {
+        return format!("lines you removed ({} of your previous version)", lines_label(start - GONE, end.saturating_sub(GONE)));
+    }
     if start == end { format!("line {start}") } else { format!("lines {start}–{end}") }
 }
 
