@@ -600,11 +600,15 @@ fn start(ctx: &Ctx, name: &str, fix: bool) -> Result<Record, String> {
     if git(root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok() {
         return Err(format!("the branch {branch} already exists: pick another name"));
     }
-    let tree = ctx.nibdir.join("worktrees").join(&slug);
+    // The folder goes by the agent's name in nib's agent list (made from its task), so the
+    // user finds it in NIBDIR: the slug when it has none yet, or that folder is taken.
+    let trees = ctx.nibdir.join("worktrees");
+    let named = mail::name_of(&ctx.mailbox, &ctx.agent).filter(|n| *n != ctx.agent).map(|n| self::slug(&n)).filter(|n| !n.is_empty() && !trees.join(n).exists());
+    let tree = trees.join(named.as_deref().unwrap_or(&slug));
     if tree.exists() {
         return Err(format!("{} already exists: pick another name", tree.display()));
     }
-    fs::create_dir_all(ctx.nibdir.join("worktrees")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&trees).map_err(|e| e.to_string())?;
     git(root, &["worktree", "add", "-q", "-b", &branch, &tree.to_string_lossy(), "HEAD"])?;
     let tree = nib_proto::path::canonical(&tree).unwrap_or(tree);
     let dir = if prefix.is_empty() { tree.clone() } else { tree.join(prefix.trim_end_matches('/')) };
@@ -717,6 +721,43 @@ mod tests {
         land(&mailbox, "claude-1", &root, &trees, "Add sum", false).unwrap();
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\nmore\n");
         assert_eq!(git(&repo, &["log", "--format=%s", "-1"]).unwrap(), "Add sum");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_tree_goes_by_the_agents_name() {
+        let dir = std::env::temp_dir().join(format!("nibd-work-named-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (repo, mailbox, nibdir) = (dir.join("repo"), dir.join("mailbox"), dir.join("nibdir"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&mailbox).unwrap();
+        if git(&repo, &["init", "-q", "-b", "trunk"]).is_err() {
+            return; // no git on this machine
+        }
+        for args in [&["config", "user.name", "T"][..], &["config", "user.email", "t@example.com"], &["config", "commit.gpgsign", "false"], &["config", "core.autocrlf", "false"]] {
+            git(&repo, args).unwrap();
+        }
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "first"]).unwrap();
+        let entry = |id: &str, name: &str| mail::Entry { id: id.into(), name: name.into(), assistant: "Claude Code".into(), model: None, task: "t".into(), busy: true, files: vec![], mode: "auto".into() };
+        // claude-1 has a name from its task; claude-2 has only its id; claude-3's name is taken.
+        mail::write_roster(&mailbox, &[entry("claude-1", "colour-the-tidepool"), entry("claude-2", "claude-2"), entry("claude-3", "colour-the-tidepool")]);
+        let start_as = |agent: &str, slug: &str| {
+            mail::make_own(&mailbox, agent).unwrap();
+            let ctx = Ctx { mailbox: mailbox.clone(), agent: agent.into(), root: repo.clone(), nibdir: nibdir.clone() };
+            let go = |args: &[&str]| run(&ctx, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), || Ok("# Plan\n1. do it\n".to_string()));
+            assert_eq!(go(&["plan", "-"]).1, 0);
+            let (out, code) = go(&["start", slug]);
+            assert_eq!(code, 0, "{out}");
+            record(&mailbox, agent).unwrap()
+        };
+        let rec = start_as("claude-1", "Paint");
+        assert!(rec.tree.ends_with("worktrees/colour-the-tidepool") && rec.branch == "nib/feat/paint", "{rec:?}");
+        let rec = start_as("claude-2", "Tests");
+        assert!(rec.tree.ends_with("worktrees/tests") && rec.branch == "nib/feat/tests", "{rec:?}");
+        let rec = start_as("claude-3", "Again");
+        assert!(rec.tree.ends_with("worktrees/again"), "{rec:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

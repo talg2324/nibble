@@ -138,7 +138,8 @@ nib-work start SLUG --fix    # a bug fix: branch nib/fix/SLUG
 ```
 
 `SLUG` is two to four words for the job (`csv-export`, `login-timeout`). It refuses until a
-plan is recorded. It prints the folder of your work tree: **from here on, work only there.**
+plan is recorded. It prints the folder of your work tree, `$NIBDIR/worktrees/` + your name in
+nib's agent list (the slug when you have none yet): **from here on, work only there.**
 
 Already changed files in the project folder (before you knew, or by mistake)? Add `--carry`:
 `nib-work start SLUG --carry` moves what you changed there into your new work tree and puts
