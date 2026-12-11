@@ -118,6 +118,7 @@ commands! {
     Panic           => "panic",             "Agents",    "Panic: pause every agent, choose which to stop";
     ToggleSsh       => "toggle_ssh",        "Panels",    "SSH panel: saved connections, connect, add a host";
     OpenFolder      => "open_folder",       "File",      "Open a folder as the project (browse this machine)";
+    OpenRecent      => "open_recent",       "File",      "Open a recent folder in a new window";
     OpenSettings    => "open_settings",     "Settings",  "Settings: Appearance";
     KeyboardShortcuts => "keyboard_shortcuts", "Settings", "Settings: Keyboard shortcuts";
     OpenLanguages   => "open_languages",    "Settings",  "Settings: Languages (add syntax highlighting)";

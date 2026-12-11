@@ -62,6 +62,9 @@ uds_windows = "1"
 # Letting go of the console window when started from Explorer (main.rs). Already in the tree.
 # And the shell's "open" for links (app/viewers.rs).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The taskbar's jump list of recent folders (jumplist.rs): its COM interfaces. The version
+# already in the tree (through wgpu).
+windows = { version = "0.58", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # Builds nib.rc into nib.exe: the icon Explorer and the taskbar show (build.rs).
@@ -69,7 +72,10 @@ embed-resource = "3.0.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Where the mouse is when a file is dropped on the window (see `drop.rs`). Same versions winit uses.
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
+# And the Dock menu's recent folders (`dock.rs`): NSApplication, NSMenu, NSMenuItem.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow", "NSApplication", "NSMenu", "NSMenuItem"] }
+# The Dock menu adds a method to winit's application delegate (`dock.rs`). Same version winit uses.
+objc2 = "0.6"
 # The app's name in the menu bar, the Dock and Cmd-Tab (`name_the_app` in main.rs): NSProcessInfo.
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSProcessInfo", "NSString"] }
 

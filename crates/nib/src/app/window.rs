@@ -43,7 +43,7 @@ fn parent_of(dir: &str, local: bool) -> String {
 }
 
 /// Start this binary with `args`, on its own: no terminal, no wait, its own process group.
-fn spawn(args: &[String]) -> std::io::Result<()> {
+pub(crate) fn spawn(args: &[String]) -> std::io::Result<()> {
     // The path it was started by: inside nibble.app on macOS, so the new one needn't re-exec.
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -76,6 +76,19 @@ impl App {
         let local = matches!(self.launch.target, Target::Local { .. });
         let dir = parent_of(&self.root, local);
         self.new_window(dir, true)
+    }
+
+    /// Open a recent folder (recent.rs) in a new window: on this machine or a saved connection.
+    pub(super) fn open_recent_window(&mut self, e: &crate::recent::Entry) -> Task<Message> {
+        let mut args = e.args();
+        if self.headless {
+            args.insert(0, "--headless".to_owned());
+        }
+        crate::control::log("window", &format!("new window: {}", args.join(" ")));
+        match spawn(&args) {
+            Ok(()) => self.flash_info(format!("Opening {} in a new window…", e.place())),
+            Err(err) => self.flash_warn(format!("couldn't open a new window: {err}")),
+        }
     }
 
     /// Open `dir` (absolute, on the connected machine) in a new window; `browse`: let the

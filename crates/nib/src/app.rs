@@ -32,6 +32,8 @@ mod window;
 
 pub use connection::ConnEvent;
 pub use web::Msg as WebMsg;
+#[cfg(target_os = "macos")]
+pub(crate) use window::spawn as spawn_window;
 
 use crate::editor_view::{Typeface, ViewEvent};
 use crate::icons::{hex, Icons};
@@ -400,6 +402,7 @@ fn app_wide(c: Command) -> bool {
                 | ToggleSsh
                 | ToggleApps
                 | OpenFolder
+                | OpenRecent
                 | NewWindow
                 | ToggleAi
                 | NextAgent
@@ -2003,6 +2006,7 @@ impl App {
                 return self.ssh_browse(root);
             }
             NewWindow => return self.new_window_here(),
+            OpenRecent => return self.palette_open_recent(),
             FocusToolbar => {
                 if self.focus == Focus::Toolbar {
                     self.leave_toolbar();

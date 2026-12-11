@@ -372,6 +372,7 @@ impl App {
                 self.remote_home = Some(home.trim_end_matches('/').to_owned()).filter(|h| !h.is_empty());
             }
         }
+        self.remember_recent();
         let Some(name) = self.launch.profile.clone() else { return };
         let root = self.tilde(&self.root);
         let saved = nib_editor::Config::load().map(|c| c.profiles.get(&name).cloned());
@@ -397,6 +398,22 @@ impl App {
         if self.ssh.open {
             self.ssh_reload();
         }
+    }
+
+    /// This window's folder goes first in the recent folders (Dock menu, jump list, Open Recent).
+    /// Not for windows nobody sees (`--headless`), nor for an SSH host that isn't saved: nothing
+    /// could open it again.
+    fn remember_recent(&self) {
+        if self.headless || cfg!(test) {
+            return;
+        }
+        let entry = match (&self.launch.profile, &self.launch.target) {
+            (Some(p), _) => crate::recent::Entry { profile: Some(p.clone()), root: self.tilde(&self.root) },
+            (None, nib_editor::Target::Local { .. }) => crate::recent::Entry { profile: None, root: self.root.clone() },
+            (None, _) => return crate::recent::set_current(None),
+        };
+        let list = crate::recent::record(entry);
+        crate::jumplist::update(&list);
     }
 
     /// "Not connected", with what to do about it (for when something needs the daemon).
