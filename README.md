@@ -17,6 +17,9 @@ Agents get API access to the editor with no MCP needed.
     <td width="50%" valign="top"><img src="assets/readme/agents.gif" alt="Four agents working at once and agreeing through the mailbox who edits report.py first" width="440"><br><sub><b>Agents tab</b>: four agents at once; two of them agree through the mailbox who edits <code>report.py</code> first</sub></td>
     <td width="50%" valign="top"><img src="assets/readme/follow.gif" alt="Follow mode typing an agent's edits into the editor" width="440"><br><sub><b>Follow</b>: the editor replays what the agent reads and types</sub></td>
   </tr>
+  <tr>
+    <td colspan="2" align="center" valign="top"><img src="assets/readme/review.gif" alt="The Review tab showing an agent's plan beside its diff, a comment sent back and answered, then the branch landed as one commit" width="440"><br><sub><b>Review</b>: the agent's plan beside its diff; comment on a line, send it back, read its answer, land the branch as one commit</sub></td>
+  </tr>
 </table>
 
 > **Status: v0.7.** Early, used daily, moving fast. Expect rough edges and breaking changes. Prebuilt for macOS (Apple silicon), Linux (x86_64) and Windows (x86_64), for local projects and SSH remotes; nibble also runs inside WSL. See [Install](#install), or [build it from source](#building-from-source).
