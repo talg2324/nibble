@@ -281,6 +281,10 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("mod+p", TogglePreview), // ⌘⇧V is commonly taken by clipboard managers
         ("mod+shift+k", DeleteLine),
         ("alt+shift+down", DuplicateLine),
+        ("alt+up", MoveLinesUp),
+        ("alt+down", MoveLinesDown),
+        ("ctrl+up", ScrollLineUp),
+        ("ctrl+down", ScrollLineDown),
         ("tab", Indent),
         ("shift+tab", Dedent),
         ("mod+]", Indent),
@@ -336,6 +340,10 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
             ("cmd+shift+up", SelectDocStart),
             ("cmd+shift+down", SelectDocEnd),
             ("alt+backspace", DeleteWordBackward),
+            ("alt+delete", DeleteWordForward),
+            // Ctrl+Up/Down are Mission Control's unless turned off there.
+            ("ctrl+pageup", ScrollLineUp),
+            ("ctrl+pagedown", ScrollLineDown),
             // The Mac's Delete key is Backspace.
             ("cmd+shift+backspace", DeleteLine),
             ("ctrl+cmd+f", ToggleFullscreen),
@@ -359,6 +367,7 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
             ("ctrl+shift+home", SelectDocStart),
             ("ctrl+shift+end", SelectDocEnd),
             ("ctrl+backspace", DeleteWordBackward),
+            ("ctrl+delete", DeleteWordForward),
             ("ctrl+shift+delete", DeleteLine),
             ("f11", ToggleFullscreen),
             // Ctrl+. is Panic.

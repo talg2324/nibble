@@ -368,6 +368,9 @@ impl Document {
     pub fn delete_word_backward(&mut self) {
         self.delete_dir(false, true);
     }
+    pub fn delete_word_forward(&mut self) {
+        self.delete_dir(true, true);
+    }
 
     fn delete_dir(&mut self, forward: bool, word: bool) {
         let text = self.text.slice(..);
@@ -377,7 +380,9 @@ impl Document {
                 return (r.from(), r.to());
             }
             let pos = r.head;
-            if forward {
+            if forward && word {
+                (pos, word_right(text, pos))
+            } else if forward {
                 (pos, next_grapheme_boundary(text, pos))
             } else if word {
                 (word_left(text, pos), pos)
@@ -630,6 +635,97 @@ impl Document {
             .transform(|r| Range::new(shift(r.anchor), shift(r.head)));
         self.commit_pending();
         self.apply(tx.with_selection(sel), EditKind::Discrete);
+    }
+
+
+    /// Swap each block of selected lines with the line above (`up`) or below, as VSCode's
+    /// Alt+Up/Down. Selections move with their text. Nothing happens when a block is already at
+    /// the top (bottom) of the file.
+    pub fn move_lines(&mut self, up: bool) {
+        let text = self.text.slice(..);
+        let last = text.len_lines() - 1;
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+        for l in self.selected_lines() {
+            match blocks.last_mut() {
+                Some((_, b)) if *b + 1 == l => *b = l,
+                _ => blocks.push((l, l)),
+            }
+        }
+        let at_edge = match (up, blocks.first(), blocks.last()) {
+            (true, Some(&(a, _)), _) => a == 0,
+            (false, _, Some(&(_, b))) => b >= last,
+            _ => true,
+        };
+        if at_edge {
+            return;
+        }
+        let le = self.line_ending;
+        let line_start = |l: usize| if l > last { text.len_chars() } else { text.line_to_char(l) };
+        let content = |l: usize| {
+            let s: String = text.line(l).chars().collect();
+            let n = s.trim_end_matches(['\n', '\r']).len();
+            s[..n].to_string()
+        };
+        // Per block: the lines it rewrites, where they start, its last line, and for each old line
+        // its offset and length (with line break) in the rewritten text.
+        let mut moved: Vec<(usize, usize, usize, usize, Vec<(usize, usize, usize)>)> = Vec::new();
+        let mut changes = Vec::new();
+        for &(a, b) in &blocks {
+            let (first, end) = if up { (a - 1, b) } else { (a, b + 1) };
+            let order: Vec<usize> =
+                if up { (a..=b).chain([a - 1]).collect() } else { [b + 1].into_iter().chain(a..=b).collect() };
+            // Every line but the file's last ends in a line break: the region keeps its own.
+            let ends_with_break = end < last;
+            let mut out = String::new();
+            let mut offs = Vec::new();
+            let mut at = 0;
+            for (i, &l) in order.iter().enumerate() {
+                out.push_str(&content(l));
+                if i + 1 < order.len() || ends_with_break {
+                    out.push_str(le);
+                }
+                let n = out.chars().count();
+                offs.push((l, at, n - at));
+                at = n;
+            }
+            let start = line_start(first);
+            changes.push((start, line_start(end + 1), Some(Tendril::from(out))));
+            moved.push((first, end, start, b, offs));
+        }
+        let tx = Transaction::change(&self.text, changes.into_iter());
+        let map = |p: usize, is_end: bool| {
+            let l = text.char_to_line(p);
+            let col = p - text.line_to_char(l);
+            for (first, end, start, b, offs) in &moved {
+                let new_start = tx.changes().map_pos(*start, Assoc::Before);
+                let find = |line: usize| offs.iter().find(|o| o.0 == line).map(|o| (o.1, o.2));
+                // A selection ending at the start of the line after a block ends after the block.
+                if is_end && col == 0 && l == b + 1 {
+                    if let Some((o, n)) = find(*b) {
+                        return new_start + o + n;
+                    }
+                }
+                if (*first..=*end).contains(&l) {
+                    if let Some((o, n)) = find(l) {
+                        return new_start + o + col.min(n);
+                    }
+                }
+            }
+            tx.changes().map_pos(p, Assoc::Before)
+        };
+        let ranges = self
+            .selection
+            .ranges()
+            .iter()
+            .map(|r| {
+                let end = |p: usize| !r.is_empty() && p == r.to();
+                Range::new(map(r.anchor, end(r.anchor)), map(r.head, end(r.head)))
+            })
+            .collect();
+        let sel = Selection::new(ranges, self.selection.primary_index());
+        self.commit_pending();
+        self.apply(tx.with_selection(sel), EditKind::Discrete);
+        self.goal_col = None;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -975,6 +1071,59 @@ mod tests {
         let mut d = Document::new(Rope::from(s), Some("t.py".into()));
         d.attach_syntax();
         d
+    }
+
+    #[test]
+    fn delete_word_forward_stops_at_word_end() {
+        let mut d = doc("foo bar baz");
+        d.set_cursor(4, false);
+        d.delete_word_forward();
+        assert_eq!(d.text, "foo  baz");
+        assert_eq!(d.selection.primary().head, 4);
+    }
+
+    #[test]
+    fn move_lines_swaps_and_keeps_the_cursor_on_its_text() {
+        let mut d = doc("a\nbb\nc");
+        d.set_cursor(3, false); // "b|b"
+        d.move_lines(true);
+        assert_eq!(d.text, "bb\na\nc");
+        assert_eq!(d.selection.primary().head, 1);
+        d.move_lines(true); // already at the top
+        assert_eq!(d.text, "bb\na\nc");
+        d.move_lines(false);
+        d.move_lines(false); // onto the last line, which has no line break
+        assert_eq!(d.text, "a\nc\nbb");
+        assert_eq!(d.selection.primary().head, 5);
+        d.move_lines(true);
+        assert_eq!(d.text, "a\nbb\nc");
+        assert!(d.undo());
+        assert_eq!(d.text, "a\nc\nbb");
+    }
+
+    #[test]
+    fn move_lines_moves_a_selected_block() {
+        let mut d = doc("1\n2\n3\n4\n");
+        // Lines 2..3 selected, ending at the start of line 4.
+        d.set_cursor(2, false);
+        d.set_cursor(6, true);
+        d.move_lines(false);
+        assert_eq!(d.text, "1\n4\n2\n3\n");
+        let r = d.selection.primary();
+        assert_eq!((r.anchor, r.head), (4, 8));
+        d.move_lines(true);
+        d.move_lines(true);
+        assert_eq!(d.text, "2\n3\n1\n4\n");
+        let r = d.selection.primary();
+        assert_eq!((r.anchor, r.head), (0, 4));
+    }
+
+    #[test]
+    fn move_lines_keeps_crlf() {
+        let mut d = Document::new(Rope::from("a\r\nb\r\n"), Some("t.txt".into()));
+        d.line_ending = "\r\n";
+        d.move_lines(false);
+        assert_eq!(d.text, "b\r\na\r\n");
     }
 
     #[test]

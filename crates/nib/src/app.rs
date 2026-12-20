@@ -2104,6 +2104,12 @@ impl App {
         }
         let page = self.rows.max(2) as isize - 1;
         let Some(tab) = self.tabs.get_mut(self.active) else { return Task::none() };
+        // The view moves, the cursor stays (even off screen, until the next key that moves it).
+        if let ScrollLineUp | ScrollLineDown = c {
+            let max = tab.doc.text.len_lines().saturating_sub(1);
+            tab.top = if c == ScrollLineUp { tab.top.saturating_sub(1) } else { (tab.top + 1).min(max) };
+            return Task::none();
+        }
         let doc = &mut tab.doc;
         let mut task = Task::none();
         match c {
@@ -2126,6 +2132,9 @@ impl App {
             DeleteBackward => doc.delete_backward(),
             DeleteForward => doc.delete_forward(),
             DeleteWordBackward => doc.delete_word_backward(),
+            DeleteWordForward => doc.delete_word_forward(),
+            MoveLinesUp => doc.move_lines(true),
+            MoveLinesDown => doc.move_lines(false),
             DeleteLine => doc.delete_lines(),
             DuplicateLine => doc.duplicate_line(),
             ToggleComment => doc.toggle_comment(),
@@ -2317,6 +2326,7 @@ impl App {
                 tab.top = (tab.top as f32 + lines.round()).clamp(0.0, max) as usize;
                 tab.left = (tab.left as f32 + cols.round()).max(0.0) as usize;
             }
+            ViewEvent::ScrollTo { top } => tab.top = top.min(doc.text.len_lines().saturating_sub(1)),
             ViewEvent::Resized { .. } | ViewEvent::Hover { .. } | ViewEvent::HoverEnd => {}
         }
     }

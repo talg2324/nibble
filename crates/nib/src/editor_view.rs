@@ -42,6 +42,10 @@ pub enum ViewEvent {
         lines: f32,
         cols: f32,
     },
+    /// The scrollbar moved: the new first line.
+    ScrollTo {
+        top: usize,
+    },
     /// The mouse moved onto the text cell at (line, visual column). `cell`: that cell, and
     /// `area`: the text area, in window coordinates (for placing a popup).
     Hover {
@@ -220,6 +224,61 @@ struct State {
     hover: Option<(usize, usize)>,
     /// When and where the last left press was (for double clicks).
     last_press: Option<(Instant, (usize, usize))>,
+    /// The scrollbar's thumb being dragged, and where on it (pixels from its top) it was grabbed.
+    bar_drag: Option<f32>,
+    /// The pointer is over the scrollbar.
+    bar_hover: bool,
+}
+
+/// The scrollbar: a thin thumb at the right edge, there only when the file is taller than the
+/// view. `HIT` wide to grab, drawn `THUMB` wide.
+const BAR_HIT: f32 = 10.0;
+const BAR_THUMB: f32 = 6.0;
+const BAR_MIN: f32 = 24.0;
+
+/// The scrollbar's rail and what it scrolls over: the first line goes from 0 to the last line,
+/// as far as the wheel scrolls.
+struct VBar {
+    rail: Rectangle,
+    rows: usize,
+    lines: usize,
+    top: usize,
+}
+
+impl VBar {
+    fn new(bounds: Rectangle, line_h: f32, lines: usize, top: usize) -> Option<Self> {
+        let rows = (bounds.height / line_h).floor().max(1.0) as usize;
+        let rail = Rectangle { x: bounds.x + bounds.width - BAR_HIT, width: BAR_HIT, ..bounds };
+        (line_h > 0.0 && lines > rows).then_some(Self { rail, rows, lines, top })
+    }
+
+    fn max_top(&self) -> usize {
+        self.lines - 1
+    }
+
+    /// The thumb's start (from the rail's top) and length.
+    fn span(&self) -> (f32, f32) {
+        let len = self.rail.height;
+        let total = self.max_top() + self.rows;
+        let thumb = (len * self.rows as f32 / total as f32).max(BAR_MIN).min(len);
+        let at = (len - thumb) * self.top.min(self.max_top()) as f32 / self.max_top() as f32;
+        (at, thumb)
+    }
+
+    fn thumb(&self) -> Rectangle {
+        let (at, h) = self.span();
+        Rectangle { y: self.rail.y + at, height: h, ..self.rail }
+    }
+
+    /// The first line that puts the thumb's start `y` pixels below the rail's top.
+    fn top_at(&self, y: f32) -> usize {
+        let (_, thumb) = self.span();
+        let room = self.rail.height - thumb;
+        if room <= 0.0 {
+            return 0;
+        }
+        ((y / room).clamp(0.0, 1.0) * self.max_top() as f32).round() as usize
+    }
 }
 
 /// Two presses on one cell within this are a double click.
@@ -303,6 +362,53 @@ where
                 self.left + ((p.x - bounds.x - gutter_w) / st.char_w).round().max(0.0) as usize;
             (line, col)
         };
+        // The scrollbar first: a press, drag or hover there is not the text's.
+        let bar = VBar::new(bounds, st.line_h, self.doc.text.len_lines(), self.top);
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let (Some(b), Some(p)) = (&bar, cursor.position_over(bounds)) {
+                    if b.rail.contains(p) {
+                        let thumb = b.thumb();
+                        let grab = p.y - thumb.y;
+                        if thumb.contains(p) {
+                            st.bar_drag = Some(grab);
+                        } else {
+                            // A click on the rail moves a page toward it.
+                            let page = b.rows.saturating_sub(1).max(1);
+                            let top = if grab < 0.0 { b.top.saturating_sub(page) } else { b.top + page };
+                            shell.publish((self.on_event)(ViewEvent::ScrollTo { top: top.min(b.max_top()) }));
+                        }
+                        shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(grab) = st.bar_drag {
+                    if let Some(b) = &bar {
+                        let top = b.top_at(position.y - b.rail.y - grab);
+                        if top != b.top {
+                            shell.publish((self.on_event)(ViewEvent::ScrollTo { top }));
+                        }
+                    }
+                    shell.capture_event();
+                    return;
+                }
+                let hover = bar.as_ref().is_some_and(|b| cursor.position_over(b.rail).is_some());
+                if hover != st.bar_hover {
+                    st.bar_hover = hover;
+                    shell.request_redraw();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if st.bar_drag.is_some() => {
+                st.bar_drag = None;
+                shell.request_redraw();
+                shell.capture_event();
+                return;
+            }
+            _ => {}
+        }
         match event {
             Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => {
                 st.shift = m.shift();
@@ -384,13 +490,17 @@ where
 
     fn mouse_interaction(
         &self,
-        _t: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _v: &Rectangle,
         _r: &Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
+        let st = tree.state.downcast_ref::<State>();
+        let bar = VBar::new(layout.bounds(), st.line_h, self.doc.text.len_lines(), self.top);
+        if st.bar_drag.is_some() || bar.is_some_and(|b| cursor.is_over(b.rail)) {
+            mouse::Interaction::default()
+        } else if cursor.is_over(layout.bounds()) {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::default()
@@ -732,6 +842,33 @@ where
                     bounds,
                 );
             }
+        }
+        // The scrollbar, coloured like `theme::scrollbar` but fainter and with no rail: brighter
+        // under the pointer, accent-coloured while dragged.
+        if let Some(b) = VBar::new(bounds, lh, nlines, self.top) {
+            let thumb = b.thumb();
+            let rect = Rectangle {
+                x: b.rail.x + (BAR_HIT - BAR_THUMB) / 2.0,
+                y: thumb.y + 2.0,
+                width: BAR_THUMB,
+                height: (thumb.height - 4.0).max(0.0),
+            };
+            let color = if st.bar_drag.is_some() {
+                th.accent
+            } else if st.bar_hover {
+                th.foreground.scale_alpha(0.5)
+            } else {
+                th.foreground.scale_alpha(0.25)
+            };
+            renderer.fill_quad(
+                Quad {
+                    bounds: rect,
+                    border: Border { radius: (BAR_THUMB / 2.0).into(), ..Border::default() },
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                color,
+            );
         }
         crate::timing::record_draw(t0.elapsed());
     }

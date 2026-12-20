@@ -37,8 +37,11 @@ commands! {
     DeleteBackward  => "delete_backward",   "Edit",      "Delete character before cursor";
     DeleteForward   => "delete_forward",    "Edit",      "Delete character after cursor";
     DeleteWordBackward => "delete_word_backward", "Edit", "Delete word before cursor";
+    DeleteWordForward => "delete_word_forward", "Edit", "Delete word after cursor";
     DeleteLine      => "delete_line",       "Edit",      "Delete line";
     DuplicateLine   => "duplicate_line",    "Edit",      "Duplicate line";
+    MoveLinesUp     => "move_lines_up",     "Edit",      "Move line(s) up";
+    MoveLinesDown   => "move_lines_down",   "Edit",      "Move line(s) down";
     ToggleComment   => "toggle_comment",    "Edit",      "Toggle line comment";
     MoveLeft        => "move_left",         "Cursor",    "Move left";
     MoveRight       => "move_right",        "Cursor",    "Move right";
@@ -52,6 +55,8 @@ commands! {
     MoveDocEnd      => "move_doc_end",      "Cursor",    "Move to end of file";
     PageUp          => "page_up",           "Cursor",    "Page up";
     PageDown        => "page_down",         "Cursor",    "Page down";
+    ScrollLineUp    => "scroll_line_up",    "Cursor",    "Scroll up a line (the cursor stays)";
+    ScrollLineDown  => "scroll_line_down",  "Cursor",    "Scroll down a line (the cursor stays)";
     SelectLeft      => "select_left",       "Selection", "Extend selection left";
     SelectRight     => "select_right",      "Selection", "Extend selection right";
     SelectUp        => "select_up",         "Selection", "Extend selection up";

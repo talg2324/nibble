@@ -1389,8 +1389,8 @@ impl App {
         let page = self.rows.max(2) as isize - 1;
         let far = isize::MAX / 2;
         let (lines, cols) = match c {
-            MoveUp => (-1, 0),
-            MoveDown => (1, 0),
+            MoveUp | ScrollLineUp => (-1, 0),
+            MoveDown | ScrollLineDown => (1, 0),
             MoveLeft => (0, -4),
             MoveRight => (0, 4),
             PageUp => (-page, 0),
