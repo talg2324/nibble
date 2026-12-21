@@ -38,7 +38,7 @@ pub fn builtin() -> Vec<Compiler> {
         },
         Compiler {
             lang: "latex".into(),
-            command: v(&["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-outdir={dir}", "{main}"]),
+            command: v(&["latexmk", "-pdf", "-synctex=1", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-outdir={dir}", "{main}"]),
             extensions: v(&["tex"]),
             pdf: DEFAULT_PDF.into(),
         },

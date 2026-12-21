@@ -37,6 +37,14 @@ pub enum ViewEvent {
         line: usize,
         col: usize,
     },
+    /// The right button at (line, visual column); `at`: the pointer and `area`: the view, in
+    /// window coordinates (to place the menu).
+    RightClick {
+        line: usize,
+        col: usize,
+        at: Point,
+        area: Rectangle,
+    },
     /// Positive = down, in lines.
     Scroll {
         lines: f32,
@@ -56,10 +64,13 @@ pub enum ViewEvent {
     },
     /// The mouse left the text (to the gutter, past the last line, off the view, onto an overlay).
     HoverEnd,
-    /// Visible text area in rows/columns.
+    /// Visible text area in rows/columns; `area`: the view and `cell`: one character's box,
+    /// in window coordinates (to place popups at the cursor).
     Resized {
         rows: usize,
         cols: usize,
+        area: Rectangle,
+        cell: Size,
     },
 }
 
@@ -99,6 +110,13 @@ struct Window {
     start: usize,
     end: usize,
     cols: Vec<usize>,
+    /// The last visual column this row shows.
+    right: usize,
+    /// The visual column at the text's left edge (horizontal scroll, or a wrapped row's start
+    /// less its indent).
+    org: usize,
+    /// The line's first row (where its number goes).
+    first: bool,
 }
 
 impl Window {
@@ -219,6 +237,7 @@ struct State {
     /// Cmd on macOS, Ctrl elsewhere.
     command: bool,
     last_size: (usize, usize),
+    last_area: Rectangle,
     /// The word under the mouse last reported with `Hover` (line, first char), `None` after a
     /// `HoverEnd`. Moving within a word, or from one non-word cell to another, says nothing.
     hover: Option<(usize, usize)>,
@@ -284,7 +303,7 @@ impl VBar {
 /// Two presses on one cell within this are a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-fn gutter_cols(doc: &Document) -> usize {
+pub fn gutter_cols(doc: &Document) -> usize {
     doc.text.len_lines().to_string().len() + 3
 }
 
@@ -352,15 +371,16 @@ where
         let gutter_w = gutter_cols(self.doc) as f32 * st.char_w;
         let rows = (bounds.height / st.line_h).floor().max(1.0) as usize;
         let cols = ((bounds.width - gutter_w) / st.char_w).floor().max(1.0) as usize;
-        if st.last_size != (rows, cols) {
+        if st.last_size != (rows, cols) || st.last_area != bounds {
             st.last_size = (rows, cols);
-            shell.publish((self.on_event)(ViewEvent::Resized { rows, cols }));
+            st.last_area = bounds;
+            let cell = Size::new(st.char_w, st.line_h);
+            shell.publish((self.on_event)(ViewEvent::Resized { rows, cols, area: bounds, cell }));
         }
         let to_doc = |p: Point, st: &State| {
-            let line = self.top + ((p.y - bounds.y) / st.line_h).max(0.0) as usize;
-            let col =
-                self.left + ((p.x - bounds.x - gutter_w) / st.char_w).round().max(0.0) as usize;
-            (line, col)
+            let row = ((p.y - bounds.y) / st.line_h).max(0.0) as usize;
+            let x = ((p.x - bounds.x - gutter_w) / st.char_w).round().max(0.0) as usize;
+            self.hit(row, x)
         };
         // The scrollbar first: a press, drag or hover there is not the text's.
         let bar = VBar::new(bounds, st.line_h, self.doc.text.len_lines(), self.top);
@@ -437,6 +457,14 @@ where
                     shell.capture_event();
                 }
             }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if let Some(p) = cursor.position_over(bounds) {
+                    let (line, col) = to_doc(p, st);
+                    st.hover = None;
+                    shell.publish((self.on_event)(ViewEvent::RightClick { line, col, at: p, area: bounds }));
+                    shell.capture_event();
+                }
+            }
             Event::Mouse(mouse::Event::CursorMoved { position }) if st.dragging => {
                 let (line, col) = to_doc(*position, st);
                 shell.publish((self.on_event)(ViewEvent::Drag { line, col }));
@@ -447,17 +475,17 @@ where
                 let area = Rectangle { x: bounds.x + gutter_w, width: bounds.width - gutter_w, ..bounds };
                 let hit = cursor.position_over(area).and_then(|p| {
                     let row = ((p.y - bounds.y) / st.line_h).floor() as usize;
-                    let line = self.top + row;
-                    let col = self.left + ((p.x - area.x) / st.char_w).floor() as usize;
-                    (line < self.doc.text.len_lines()).then_some((line, col, row))
+                    let x = ((p.x - area.x) / st.char_w).floor() as usize;
+                    let (line, col, past) = self.hit_row(row, x);
+                    (line < self.doc.text.len_lines() && !past).then_some((line, col, row, x))
                 });
-                let now = hit.and_then(|(line, col, _)| self.word_at(line, col));
+                let now = hit.and_then(|(line, col, _, _)| self.word_at(line, col));
                 if now != st.hover {
                     st.hover = now;
                     let ev = match hit.filter(|_| now.is_some()) {
-                        Some((line, col, row)) => {
+                        Some((line, col, row, x)) => {
                             let cell = Rectangle {
-                                x: area.x + (col - self.left) as f32 * st.char_w,
+                                x: area.x + x as f32 * st.char_w,
                                 y: bounds.y + row as f32 * st.line_h,
                                 width: st.char_w,
                                 height: st.line_h,
@@ -551,7 +579,6 @@ where
         };
         let rows = (bounds.height / lh).ceil() as usize;
         let first = self.top.min(nlines.saturating_sub(1));
-        let last = (self.top + rows).min(nlines);
         let ranges = doc.selection.ranges();
         let (cur_line, _) = doc.cursor_line_col();
         let tab = doc.tab_width;
@@ -564,11 +591,33 @@ where
         // Columns in view: only these are walked, coloured and drawn, however long the line.
         let right = self.left + (text_clip.width / cw).ceil().max(0.0) as usize + 1;
 
-        // Each visible line's window: from the char at column `left` to past column `right`.
-        let windows: Vec<Window> = (first..last)
-            .map(|line| {
-                let lstart = t.line_to_char(line);
-                let lend = line_end(t, line);
+        // Each visible row's window: from the char at column `left` to past column `right`, or
+        // with soft wrap, one row of a line.
+        let mut windows: Vec<Window> = Vec::new();
+        let mut row_lines: Vec<usize> = Vec::new();
+        let mut line = first;
+        while windows.len() < rows && line < nlines {
+            let lstart = t.line_to_char(line);
+            let lend = line_end(t, line);
+            if doc.wrap_cols.is_some() {
+                let lr = doc.line_rows(line);
+                for r in 0..lr.count() {
+                    if windows.len() >= rows {
+                        break;
+                    }
+                    let start = lr.starts[r];
+                    let end = lr.starts.get(r + 1).copied().unwrap_or(lend);
+                    let mut col = lr.cols[r];
+                    let mut cols = vec![col];
+                    for c in t.slice(start..end).chars() {
+                        col += cell_width(c, col, tab);
+                        cols.push(col);
+                    }
+                    let org = lr.cols[r] - if r > 0 { lr.indent.min(lr.cols[r]) } else { 0 };
+                    windows.push(Window { lstart, lend, start, end, cols, right: col, org, first: r == 0 });
+                    row_lines.push(line);
+                }
+            } else {
                 let (start, start_col) = advance(t, lstart, lend, 0, self.left, tab);
                 let mut cols = vec![start_col];
                 let mut col = start_col;
@@ -581,9 +630,12 @@ where
                     end += 1;
                     cols.push(col);
                 }
-                Window { lstart, lend, start, end, cols }
-            })
-            .collect();
+                windows.push(Window { lstart, lend, start, end, cols, right, org: self.left, first: true });
+                row_lines.push(line);
+            }
+            line += 1;
+        }
+        let last = line;
 
         // Highlight only those windows (adjacent ones in one go), and not lines too long to be
         // worth colouring.
@@ -622,9 +674,10 @@ where
             wrapping: text::Wrapping::None,
         };
 
-        for (row, (line, w)) in (first..last).zip(&windows).enumerate() {
+        for (row, (&line, w)) in row_lines.iter().zip(&windows).enumerate() {
             let y = bounds.y + row as f32 * lh;
             let (lstart, lend) = (w.lstart, w.lend);
+            let (org, right) = (w.org, w.right);
 
             if line == cur_line && no_selection {
                 quad(
@@ -652,8 +705,8 @@ where
                     let a = w.col(m.from.max(lstart), right);
                     // Past the end of the line: its newline, one cell.
                     let b = if m.to > lend { w.col(lend, right) + 1 } else { w.col(m.to, right) };
-                    let x0 = text_x + (a as f32 - self.left as f32) * cw;
-                    let x1 = text_x + (b as f32 - self.left as f32) * cw;
+                    let x0 = text_x + (a as f32 - org as f32) * cw;
+                    let x1 = text_x + (b as f32 - org as f32) * cw;
                     Rectangle { x: x0, y, width: x1 - x0, height: lh }.intersection(&text_clip)
                 };
                 if let Some(r) = rect {
@@ -665,8 +718,8 @@ where
                 }
             }
 
-            // Line number
-            let num = format!("{:>w$}", line + 1, w = gcols - 2);
+            // Line number (on a wrapped line's first row only)
+            let num = if w.first { format!("{:>w$}", line + 1, w = gcols - 2) } else { String::new() };
             let nc = if line == cur_line {
                 th.gutter_current
             } else {
@@ -691,9 +744,9 @@ where
                 |renderer: &mut Renderer, run: &mut String, run_col: usize, color: Color| {
                     if !run.is_empty()
                         && !run.trim().is_empty()
-                        && run_col + run.chars().count() > self.left
+                        && run_col + run.chars().count() > org
                     {
-                        let x = text_x + (run_col as f32 - self.left as f32) * cw;
+                        let x = text_x + (run_col as f32 - org as f32) * cw;
                         renderer.fill_text(
                             mk_text(std::mem::take(run), self.face.size),
                             Point::new(x, y),
@@ -719,7 +772,7 @@ where
                 match (selected, sel_start) {
                     (true, None) => sel_start = Some(col),
                     (false, Some(s)) => {
-                        self.sel_quad(renderer, &quad, text_x, y, s, col, cw, lh, text_clip);
+                        self.sel_quad(renderer, &quad, text_x, org, y, s, col, cw, lh, text_clip);
                         sel_start = None;
                     }
                     _ => {}
@@ -746,13 +799,13 @@ where
             let nl_selected = at_end && lend < t.len_chars() && selected_at(lend);
             match (sel_start, nl_selected) {
                 (Some(s), true) => {
-                    self.sel_quad(renderer, &quad, text_x, y, s, col + 1, cw, lh, text_clip)
+                    self.sel_quad(renderer, &quad, text_x, org, y, s, col + 1, cw, lh, text_clip)
                 }
                 (Some(s), false) => {
-                    self.sel_quad(renderer, &quad, text_x, y, s, col, cw, lh, text_clip)
+                    self.sel_quad(renderer, &quad, text_x, org, y, s, col, cw, lh, text_clip)
                 }
                 (None, true) => {
-                    self.sel_quad(renderer, &quad, text_x, y, col, col + 1, cw, lh, text_clip)
+                    self.sel_quad(renderer, &quad, text_x, org, y, col, col + 1, cw, lh, text_clip)
                 }
                 _ => {}
             }
@@ -769,11 +822,11 @@ where
                 .filter(|_| at_end);
             if let Some((label, color)) = after_end {
                 let at = col + BLAME_GAP;
-                if at >= self.left {
-                    let x = text_x + (at - self.left) as f32 * cw;
+                if at >= org {
+                    let x = text_x + (at - org) as f32 * cw;
                     renderer.fill_text(mk_text(label.clone(), self.face.size), Point::new(x, y), color, text_clip);
-                } else if at + label.chars().count() > self.left {
-                    let shown: String = label.chars().skip(self.left - at).collect();
+                } else if at + label.chars().count() > org {
+                    let shown: String = label.chars().skip(org - at).collect();
                     renderer.fill_text(mk_text(shown, self.face.size), Point::new(text_x, y), color, text_clip);
                 }
             }
@@ -787,17 +840,21 @@ where
             if line < first || line >= last {
                 continue;
             }
-            let w = &windows[line - first];
-            // Off to the left or the right of the view.
-            if r.head < w.start || r.head > w.end {
+            // Its row: the one it is in (a wrapped row's end is the next row's start), else
+            // off to the left or the right of the view.
+            let wrapped = doc.wrap_cols.is_some();
+            let Some(idx) = windows.iter().zip(&row_lines).position(|(w, &l)| {
+                l == line && w.start <= r.head && (r.head < w.end || r.head == w.end && (!wrapped || w.end == w.lend))
+            }) else {
+                continue;
+            };
+            let w = &windows[idx];
+            let col = w.col(r.head, w.right);
+            if col < w.org {
                 continue;
             }
-            let col = w.col(r.head, right);
-            if col < self.left {
-                continue;
-            }
-            let x = text_x + (col - self.left) as f32 * cw;
-            let y = bounds.y + (line - first) as f32 * lh;
+            let x = text_x + (col - w.org) as f32 * cw;
+            let y = bounds.y + idx as f32 * lh;
             let (color, w) = self.tag.as_ref().map_or((th.cursor, 2.0), |(_, c)| (*c, 2.5));
             quad(
                 renderer,
@@ -814,7 +871,7 @@ where
                 let size = (self.face.size * 0.8).max(9.0);
                 let fh = lh * 0.85;
                 let fw = name.chars().count() as f32 * cw * 0.8 + 8.0;
-                let fy = if line > first { y - fh } else { y + lh };
+                let fy = if idx > 0 { y - fh } else { y + lh };
                 let flag = Rectangle { x: x - 1.25, y: fy, width: fw, height: fh };
                 renderer.fill_quad(
                     Quad {
@@ -875,6 +932,31 @@ where
 }
 
 impl<Message> EditorView<'_, Message> {
+    /// The (line, visual column) shown at screen row `row`, cell `x` of the text area.
+    fn hit(&self, row: usize, x: usize) -> (usize, usize) {
+        let (line, col, _) = self.hit_row(row, x);
+        (line, col)
+    }
+
+    /// As `hit`, and whether the row is past the end of the text.
+    fn hit_row(&self, row: usize, x: usize) -> (usize, usize, bool) {
+        if self.doc.wrap_cols.is_none() {
+            return (self.top + row, self.left + x, false);
+        }
+        let n = self.doc.text.len_lines();
+        let (mut line, mut r) = (self.top.min(n.saturating_sub(1)), row);
+        loop {
+            let lr = self.doc.line_rows(line);
+            if r < lr.count() || line + 1 >= n {
+                let past = r >= lr.count();
+                let r = r.min(lr.count() - 1);
+                return (line, lr.vcol_at(r, x), past);
+            }
+            r -= lr.count();
+            line += 1;
+        }
+    }
+
     /// The word at (line, visual column): its line and first char. Not on a word: `None`.
     fn word_at(&self, line: usize, col: usize) -> Option<(usize, usize)> {
         let t = self.doc.text.slice(..);
@@ -895,6 +977,7 @@ impl<Message> EditorView<'_, Message> {
         renderer: &mut R,
         quad: &impl Fn(&mut R, Rectangle, Color),
         text_x: f32,
+        org: usize,
         y: f32,
         c0: usize,
         c1: usize,
@@ -902,8 +985,8 @@ impl<Message> EditorView<'_, Message> {
         lh: f32,
         clip: Rectangle,
     ) {
-        let x0 = text_x + (c0 as f32 - self.left as f32) * cw;
-        let x1 = text_x + (c1 as f32 - self.left as f32) * cw;
+        let x0 = text_x + (c0 as f32 - org as f32) * cw;
+        let x1 = text_x + (c1 as f32 - org as f32) * cw;
         if let Some(r) = (Rectangle {
             x: x0,
             y,

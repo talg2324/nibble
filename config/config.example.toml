@@ -14,6 +14,8 @@
 # beginner_mode = false    # shortcut cheat sheet on the right
 # blame = true             # selecting code shows who last committed it, when, and the commit
 # diff_split = true        # the review tab shows old and new lines side by side (v switches)
+# soft_wrap = ["tex", "typ", "bib", "md"]  # these files wrap long lines at the pane's edge
+#                          # (Alt+Z: on / off for one tab)
 
 [window]
 # width = 1200             # logical pixels; also Settings > Appearance > Window
@@ -90,7 +92,7 @@
 # [compile.typst]
 # command = ["typst", "compile", "--root", "{root}", "--diagnostic-format", "short", "{main}", "{pdf}"]
 # [compile.latex]
-# command = ["latexmk", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-outdir={dir}", "{main}"]
+# command = ["latexmk", "-pdf", "-synctex=1", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-outdir={dir}", "{main}"]
 # pdf = "{dir}/{stem}.pdf"       # the file it writes (default)
 # [compile.pandoc]
 # command = ["pandoc", "{main}", "-o", "{pdf}"]

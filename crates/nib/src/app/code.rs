@@ -33,11 +33,22 @@ const HOVER_MAX_H: f32 = 360.0;
 pub struct State {
     pub picker: Option<Picker>,
     pub rename: Option<Rename>,
+    /// The right-click menu.
+    pub menu: Option<super::context_menu::Menu>,
+    /// The completion list at the cursor.
+    pub complete: Option<super::complete::Complete>,
+    /// The code view and one character's box, in window coordinates (its last `Resized`).
+    pub view_area: Rectangle,
+    pub cell: iced::Size,
     hover: Hover,
     back: Vec<Spot>,
     forward: Vec<Spot>,
     /// File extensions the daemon has a language server for (its `Hello`).
     pub lsp_extensions: HashSet<String>,
+    /// Servers that could not be started, by file extension: (server, what to do about it).
+    missing: HashMap<String, (String, String)>,
+    /// Servers whose "not found" bar was closed.
+    pub missing_dismissed: HashSet<String>,
 }
 
 /// Signature and docs of the symbol under the mouse.
@@ -81,7 +92,7 @@ impl HoverPopup {
 impl State {
     /// An overlay has the keyboard.
     pub fn modal(&self) -> bool {
-        self.picker.is_some() || self.rename.is_some()
+        self.picker.is_some() || self.rename.is_some() || self.menu.is_some()
     }
 }
 
@@ -109,8 +120,13 @@ struct Spot {
     pos: Pos,
 }
 
+/// The tab's file extension, lower case.
+fn tab_ext(t: &Tab) -> Option<String> {
+    t.doc.path.as_deref().and_then(Path::extension).and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
+}
+
 /// Files the language server handles (by extension: syntax may not be attached yet).
-fn has_lsp(t: &Tab, exts: &HashSet<String>) -> bool {
+pub(super) fn has_lsp(t: &Tab, exts: &HashSet<String>) -> bool {
     !t.local
         && t.media.is_none()
         && t.doc.path.as_deref().and_then(Path::extension).and_then(|e| e.to_str()).is_some_and(|e| exts.contains(e))
@@ -132,6 +148,61 @@ impl App {
         let path = t.doc.path.as_ref().unwrap().to_string_lossy().into_owned();
         let text = t.doc.text.to_string();
         self.notify(ClientNotify::DocSync { path, version, text });
+    }
+
+    /// nibd could not start `server` for files with `extensions`: say so above those files.
+    pub(super) fn lsp_missing(&mut self, server: String, extensions: Vec<String>, msg: String) {
+        for e in extensions {
+            self.code.missing.insert(e, (server.clone(), msg.clone()));
+        }
+    }
+
+    /// A query failed for want of its server: the bar comes back for that tab's server.
+    fn lsp_missing_again(&mut self, tab: u64) {
+        let ext = self.tabs.iter().find(|t| t.id == tab).and_then(tab_ext);
+        if let Some((server, _)) = ext.and_then(|e| self.code.missing.get(&e)) {
+            self.code.missing_dismissed.remove(&server.clone());
+        }
+    }
+
+    /// The bar above a file whose language server is missing: which, and how to install it.
+    pub(super) fn lsp_missing_bar(&self, t: &Tab) -> Option<Element<'_, Message>> {
+        if t.local {
+            return None;
+        }
+        let (server, msg) = self.code.missing.get(&tab_ext(t)?)?;
+        if self.code.missing_dismissed.contains(server) {
+            return None;
+        }
+        let th = &self.theme;
+        let what = "go to definition (⌘/Ctrl+click), rename, references and completion need it";
+        let close = button(text("×").size(14).color(th.dim))
+            .on_press(Message::LspMissingDismiss(server.clone()))
+            .padding([0, 8])
+            .style(|_, _| button::Style::default());
+        let warn = th.warn;
+        let bar = row![
+            column![
+                text(format!("{server}: language server not found — {what}")).size(12.5).color(warn),
+                text(msg.clone()).size(12).font(crate::fonts::mono()).color(th.foreground),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            close,
+        ]
+        .align_y(Alignment::Center);
+        let (bg, border) = (th.panel, th.divider);
+        Some(
+            container(bar)
+                .padding([5, 10])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(bg.into()),
+                    border: Border { color: border, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                })
+                .into(),
+        )
     }
 
     /// Sync the active tab (also on open, so the server starts indexing before the first query).
@@ -176,7 +247,7 @@ impl App {
     }
 
     /// Ask about the symbol at char index `at` in the active tab.
-    fn lsp_query(&mut self, at: usize, op: LspOp) -> Task<Message> {
+    pub(super) fn lsp_query(&mut self, at: usize, op: LspOp) -> Task<Message> {
         self.lsp_sync();
         let t = &self.tabs[self.active];
         let (line, col) = t.doc.line_col_of(at);
@@ -193,13 +264,21 @@ impl App {
         op: LspOp,
         result: Result<Response, RpcError>,
     ) -> Task<Message> {
+        if op == LspOp::Completion {
+            return self.on_completions(tab, result);
+        }
         let r = match result {
             Ok(r) => r,
             // No server (or it failed): plain text matching still does the job.
             Err(_) if op == LspOp::Highlights => return self.text_occurrences_if(tab, version),
             // Not worth a message: the mouse just passed by.
             Err(_) if op == LspOp::Hover => return Task::none(),
-            Err(e) => return self.flash_warn(e.msg),
+            Err(e) => {
+                if e.kind == nib_proto::ErrorKind::NotFound {
+                    self.lsp_missing_again(tab);
+                }
+                return self.flash_warn(e.msg);
+            }
         };
         match (op, r) {
             (LspOp::Definition, Response::Locations(l)) => match l.len() {
@@ -534,6 +613,9 @@ impl App {
 
     /// Keys while an overlay is open.
     pub(super) fn code_key(&mut self, chord: KeyChord, text: Option<String>) -> Task<Message> {
+        if self.code.menu.is_some() {
+            return self.context_menu_key(chord);
+        }
         if self.code.rename.is_some() {
             return self.rename_key(chord, text);
         }
@@ -612,6 +694,12 @@ impl App {
         let mut layers = stack![base];
         if let Some(h) = self.hover_view() {
             layers = layers.push(h);
+        }
+        if let Some(m) = self.context_menu_view() {
+            return layers.push(m).into();
+        }
+        if let Some(c) = self.complete_view() {
+            layers = layers.push(c);
         }
         let card = match (&self.code.picker, &self.code.rename) {
             _ if self.palette.is_some() => self.palette_view(),

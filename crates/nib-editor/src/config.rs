@@ -365,6 +365,13 @@ pub struct EditorConfig {
     /// Settings → Languages was shown once on startup (set when it closes).
     #[serde(default)]
     pub languages_offered: bool,
+    /// File extensions whose long lines wrap at the pane's edge (Alt+Z switches one tab).
+    #[serde(default = "default_soft_wrap")]
+    pub soft_wrap: Vec<String>,
+}
+
+fn default_soft_wrap() -> Vec<String> {
+    ["tex", "typ", "bib", "md"].map(String::from).to_vec()
 }
 
 fn default_true() -> bool {
@@ -398,6 +405,7 @@ impl Default for EditorConfig {
             beginner_mode: false,
             blame: true,
             diff_split: true,
+            soft_wrap: default_soft_wrap(),
             languages_offered: false,
         }
     }

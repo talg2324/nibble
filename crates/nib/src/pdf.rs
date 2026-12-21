@@ -71,6 +71,8 @@ pub struct PdfDoc {
     pub bytes: usize,
     pub pages: Vec<PageInfo>,
     pub outline: Vec<OutlineItem>,
+    /// Every page's words, read the first time they are needed (`all_words`).
+    words: std::sync::OnceLock<Vec<Vec<Word>>>,
 }
 
 impl std::fmt::Debug for PdfDoc {
@@ -106,10 +108,110 @@ fn load_inner(data: Vec<u8>) -> Result<PdfDoc, String> {
             .collect();
         (pages, r.outline())
     };
-    Ok(PdfDoc { pdf, bytes, pages, outline })
+    Ok(PdfDoc { pdf, bytes, pages, outline, words: std::sync::OnceLock::new() })
+}
+
+/// A word printed on a page: its letters in lower case and its box, in points from the page's
+/// top-left as shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Collects the page's text as words (`PdfDoc::words`).
+#[derive(Default)]
+struct Words {
+    out: Vec<Word>,
+    /// The word being read, where its last glyph ended, and its baseline.
+    cur: Option<(Word, f32, f32)>,
+}
+
+impl Words {
+    fn end_word(&mut self) {
+        if let Some((w, _, _)) = self.cur.take() {
+            if !w.text.is_empty() {
+                self.out.push(w);
+            }
+        }
+    }
+}
+
+impl<'a> hayro::hayro_interpret::Device<'a> for Words {
+    fn draw_path(&mut self, _: &hayro::kurbo::BezPath, _: hayro::hayro_interpret::DrawProps<'a>, _: &hayro::hayro_interpret::DrawMode) {}
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<hayro::hayro_interpret::SoftMask<'a>>, _: hayro::hayro_interpret::BlendMode) {}
+    fn draw_image(&mut self, _: hayro::hayro_interpret::Image<'a, '_>, _: hayro::hayro_interpret::ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+    fn draw_glyph_run(&mut self, run: &hayro::hayro_interpret::font::GlyphRun<'_, 'a>, props: hayro::hayro_interpret::DrawProps<'a>, _: &hayro::hayro_interpret::DrawMode) {
+        use hayro::hayro_interpret::font::Glyph;
+        use hayro::hayro_interpret::hayro_cmap::BfString;
+        for g in run.glyphs() {
+            let m = props.transform * g.transform();
+            let o = m * KPoint::ZERO;
+            // Glyph space is 1000 units to the em.
+            let em = ((m * KPoint::new(1000.0, 0.0)) - o).hypot() as f32;
+            let adv = match &**g {
+                Glyph::Outline(o) => o.advance_width(),
+                Glyph::Type3(t) => t.advance_width(),
+            }
+            .unwrap_or(500.0);
+            let end = ((m * KPoint::new(adv as f64, 0.0)).x) as f32;
+            let (x, y) = (o.x as f32, o.y as f32);
+            let text = match g.as_unicode() {
+                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::String(s)) => s,
+                None => String::new(),
+            };
+            // A space, a gap wider than a sixth of an em, or another line ends the word.
+            let joins = self.cur.as_ref().is_some_and(|(_, last, base)| (base - y).abs() < em * 0.3 && (x - last).abs() < em * 0.17);
+            if !joins {
+                self.end_word();
+            }
+            for c in text.chars() {
+                if !c.is_alphanumeric() {
+                    self.end_word();
+                    continue;
+                }
+                let (w, last, _) = self.cur.get_or_insert_with(|| (Word { text: String::new(), x, y: y - em * 0.75, w: 0.0, h: em }, x, y));
+                w.text.extend(c.to_lowercase());
+                w.w = (end - w.x).max(w.w);
+                *last = end;
+            }
+            if let Some((_, last, _)) = &mut self.cur {
+                *last = end;
+            }
+        }
+    }
 }
 
 impl PdfDoc {
+    /// Every page's words (read once per file).
+    pub fn all_words(&self) -> &[Vec<Word>] {
+        self.words.get_or_init(|| (0..self.pages.len()).map(|p| self.words(p)).collect())
+    }
+
+    /// The words printed on page `page`, in the order the page draws them (reading order for
+    /// what LaTeX and Typst write).
+    pub fn words(&self, page: usize) -> Vec<Word> {
+        catch_unwind(AssertUnwindSafe(|| {
+            use hayro::hayro_interpret::{interpret_page, Context, InterpreterCache};
+            let Some(p) = self.pdf.pages().get(page) else { return Vec::new() };
+            let (w, h) = p.render_dimensions();
+            let cache = InterpreterCache::new();
+            let mut ctx = Context::new(p.initial_transform(true).to_kurbo(), KRect::new(0.0, 0.0, w as f64, h as f64), &cache, p.xref(), InterpreterSettings::default());
+            let mut dev = Words::default();
+            interpret_page(p, &mut ctx, &mut dev);
+            dev.end_word();
+            dev.out
+        }))
+        .unwrap_or_default()
+    }
+
     /// Draw page `page` at `scale` pixels per point (capped to keep the bitmap a sane size).
     /// Returns width, height and RGBA bytes. CPU-heavy: run it off the UI thread.
     pub fn rasterize(&self, page: usize, scale: f32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -321,6 +423,8 @@ pub enum Msg {
     /// The window's scale factor (pixels per logical pixel).
     Dpi(f32),
     Resized(Size),
+    /// The pane appeared (again): a new scrolling pane, at the top until told otherwise.
+    Shown(Size),
     Scrolled(Viewport),
     Hover(usize, Point),
     Unhover,
@@ -328,6 +432,8 @@ pub enum Msg {
     Outline(usize),
     /// Back to fitting the page width.
     Fit,
+    /// The marker of a jump from the source has been seen long enough.
+    Unmark,
 }
 
 pub fn scroll_id() -> iced::widget::Id {
@@ -349,6 +455,11 @@ pub struct PdfView {
     /// The pointer, over page `.0` at `.1` (logical pixels from the page's corner).
     hover: Option<(usize, Point)>,
     pub outline_open: bool,
+    /// Where a jump from the source landed: page and point (points from its top-left).
+    pub mark: Option<(usize, f32, f32)>,
+    /// The pane was just rebuilt (after another view covered it): its first scroll report is
+    /// its fresh state at the top, not the reader's place, which is being scrolled back to.
+    restoring: bool,
 }
 
 impl PdfView {
@@ -365,6 +476,8 @@ impl PdfView {
             failed: HashMap::new(),
             hover: None,
             outline_open,
+            mark: None,
+            restoring: false,
         }
     }
 
@@ -537,12 +650,40 @@ impl PdfView {
 
     pub fn on_scrolled(&mut self, v: Viewport) {
         let o = v.absolute_offset();
-        self.offset = Vector::new(o.x, o.y);
         self.size = v.bounds().size();
+        if std::mem::take(&mut self.restoring) && o.x == 0.0 && o.y == 0.0 {
+            return;
+        }
+        self.offset = Vector::new(o.x, o.y);
+    }
+
+    /// The pane appeared, new (iced made a fresh one at the top): where to scroll it back to.
+    pub fn on_shown(&mut self, size: Size) -> Vector {
+        let _ = self.resize(size);
+        self.restoring = self.offset != Vector::ZERO;
+        self.offset
     }
 
     pub fn set_hover(&mut self, hover: Option<(usize, Point)>) {
         self.hover = hover;
+    }
+
+    /// The pointer's spot: page, and points from its top-left corner.
+    pub fn hover_spot(&self) -> Option<(usize, f32, f32)> {
+        let (page, p) = self.hover?;
+        let z = self.zoom();
+        Some((page, p.x / z, p.y / z))
+    }
+
+    /// Scroll so (`x`, `y`) of `page` is a third of the way down the pane, and mark it.
+    pub fn reveal(&mut self, page: usize, x: f32, y: f32) -> Vector {
+        let z = self.zoom();
+        let above = self.size.height / 3.0 / z;
+        self.mark = Some((page, x, y));
+        let to = self.go_to(page, Some((y - above).max(0.0)));
+        let max_x = (self.content_width() - self.size.width).max(0.0);
+        self.offset.x = (PAD + x * z - self.size.width / 2.0).clamp(0.0, max_x);
+        Vector::new(self.offset.x, to.y)
     }
 
     /// The link under the pointer.
@@ -609,6 +750,16 @@ impl PdfView {
                     .style(|_| container::Style::default().background(Color::WHITE))
                     .into(),
             };
+            let body = match self.mark.filter(|m| m.0 == i) {
+                Some((_, x, y)) => {
+                    let bar = container(space()).width(Length::Fixed(3.0)).height(Length::Fixed(14.0 * z)).style(|_| {
+                        container::Style::default().background(Color::from_rgb8(0xe5, 0x39, 0x35))
+                    });
+                    let placed = container(bar).padding(Padding { left: (x * z - 4.0).max(0.0), top: (y * z - 2.0 * z).max(0.0), ..Padding::ZERO });
+                    iced::widget::stack![body, placed].into()
+                }
+                None => body,
+            };
             let mut area = mouse_area(body).on_move(move |p| Msg::Hover(i, p)).on_exit(Msg::Unhover).on_press(Msg::Click);
             if hover_link && self.hover.is_some_and(|(p, _)| p == i) {
                 area = area.interaction(mouse::Interaction::Pointer);
@@ -628,7 +779,7 @@ impl PdfView {
             .style(crate::theme::scrollbar)
             .width(Length::Fill)
             .height(Length::Fill);
-        let pane = container(sensor(pane).on_show(Msg::Resized).on_resize(Msg::Resized))
+        let pane = container(sensor(pane).on_show(Msg::Shown).on_resize(Msg::Resized))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style::default().background(bg));

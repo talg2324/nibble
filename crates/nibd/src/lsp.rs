@@ -322,15 +322,18 @@ impl Client {
                 let msg = self.failed.clone().unwrap_or_else(|| {
                     format!("the {} language server keeps exiting; see the nibd log", self.spec.name)
                 });
-                return Err(RpcError::new(ErrorKind::Io, msg));
+                // Never started (not installed): still "not found", so the client says how to install it.
+                let kind = if self.failed.is_some() { ErrorKind::NotFound } else { ErrorKind::Io };
+                return Err(RpcError::new(kind, msg));
             }
             self.starts += 1;
             let server = self.spawn().map_err(|msg| {
                 self.failed = Some(msg.clone());
                 if !self.reported {
                     self.reported = true;
-                    let _ = self.tx.send(ServerMsg::Notify(ServerNotify::Log {
-                        level: LogLevel::Warn,
+                    let _ = self.tx.send(ServerMsg::Notify(ServerNotify::LspMissing {
+                        server: self.spec.name.clone(),
+                        extensions: self.spec.extensions.clone(),
                         msg: msg.clone(),
                     }));
                 }
@@ -407,6 +410,10 @@ impl Client {
                         "documentHighlight": {},
                         "rename": { "prepareSupport": true },
                         "hover": { "contentFormat": ["markdown", "plaintext"] },
+                        "completion": {
+                            "completionItem": { "snippetSupport": true, "insertReplaceSupport": false, "labelDetailsSupport": true },
+                            "contextSupport": true,
+                        },
                     },
                 },
             },
@@ -478,6 +485,10 @@ impl Client {
                 "textDocument/rename"
             }
             LspOp::Hover => "textDocument/hover",
+            LspOp::Completion => {
+                params["context"] = json!({ "triggerKind": 1 });
+                "textDocument/completion"
+            }
         };
         let mut io = io.lock().unwrap();
         let id = io.next_id;
@@ -787,6 +798,7 @@ fn convert(q: &Query, result: &Value, enc: Encoding, lines: &mut Lines) -> Respo
                 .collect();
             Response::Edits(files)
         }
+        LspOp::Completion => completions(q, result, enc, lines),
         LspOp::Hover => {
             let markdown = hover_markdown(&result["contents"]);
             if markdown.trim().is_empty() {
@@ -802,6 +814,127 @@ fn convert(q: &Query, result: &Value, enc: Encoding, lines: &mut Lines) -> Respo
             Response::Hover(Some(HoverInfo { markdown, start, end }))
         }
     }
+}
+
+/// A completion list (`CompletionItem[] | CompletionList | null`) as text to insert.
+fn completions(q: &Query, result: &Value, enc: Encoding, lines: &mut Lines) -> Response {
+    let (items, incomplete) = match result {
+        Value::Array(a) => (a.as_slice(), false),
+        Value::Object(o) => (
+            o.get("items").and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
+            o.get("isIncomplete").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        _ => (&[][..], false),
+    };
+    // Without an edit of its own, an item replaces the word being typed.
+    let line = lines.line(&q.path, q.pos.line).unwrap_or_default().to_string();
+    let before: Vec<char> = line.chars().take(q.pos.col as usize).collect();
+    let typed = before.iter().rev().take_while(|c| c.is_alphanumeric() || **c == '_').count() as u32;
+    let word = (Pos { line: q.pos.line, col: q.pos.col - typed }, q.pos);
+    let defaults = result.get("itemDefaults").and_then(|d| d.get("editRange"));
+    let items = items
+        .iter()
+        .take(2000)
+        .filter_map(|it| {
+            let label = it["label"].as_str()?.to_string();
+            let snippet = it["insertTextFormat"].as_u64() == Some(2);
+            let edit = it.get("textEdit").filter(|e| e.is_object());
+            let range = edit.map(|e| e.get("range").or_else(|| e.get("insert")).unwrap_or(&Value::Null)).or(defaults.map(|d| d.get("insert").unwrap_or(d)));
+            let raw = edit
+                .and_then(|e| e["newText"].as_str())
+                .or_else(|| it["insertText"].as_str())
+                .unwrap_or(&label)
+                .to_string();
+            let (text, cursor) = if snippet { plain_snippet(&raw) } else { (raw, None) };
+            let (start, end) = match range.filter(|r| r.get("start").is_some()) {
+                Some(r) => (lines.pos(&q.path, &r["start"], enc), lines.pos(&q.path, &r["end"], enc)),
+                None => word,
+            };
+            let mut detail = it["detail"].as_str().unwrap_or_default().to_string();
+            if detail.is_empty() {
+                detail = it["labelDetails"]["description"].as_str().unwrap_or_default().to_string();
+            }
+            Some(nib_proto::Completion {
+                filter: it["filterText"].as_str().unwrap_or(&label).to_string(),
+                sort: it["sortText"].as_str().unwrap_or(&label).to_string(),
+                kind: it["kind"].as_u64().unwrap_or(0).min(255) as u8,
+                label,
+                detail,
+                text,
+                start,
+                end,
+                cursor,
+            })
+        })
+        .collect();
+    Response::Completions { items, incomplete }
+}
+
+/// A snippet (`\\frac{${1:num}}{$2}$0`) as plain text: placeholders keep their default text,
+/// choices their first; the cursor goes to the first tab stop (in chars).
+fn plain_snippet(s: &str) -> (String, Option<u32>) {
+    let mut out = String::new();
+    let mut stops: Vec<(u32, u32)> = Vec::new();
+    let c: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut depth_closers = 0usize;
+    while i < c.len() {
+        match c[i] {
+            '\\' if i + 1 < c.len() && matches!(c[i + 1], '$' | '}' | '\\') => {
+                out.push(c[i + 1]);
+                i += 2;
+            }
+            '$' if i + 1 < c.len() && c[i + 1].is_ascii_digit() => {
+                let mut j = i + 1;
+                let mut n = 0u32;
+                while j < c.len() && c[j].is_ascii_digit() {
+                    n = n * 10 + c[j].to_digit(10).unwrap();
+                    j += 1;
+                }
+                stops.push((n, out.chars().count() as u32));
+                i = j;
+            }
+            '$' if i + 2 < c.len() && c[i + 1] == '{' && c[i + 2].is_ascii_digit() => {
+                let mut j = i + 2;
+                let mut n = 0u32;
+                while j < c.len() && c[j].is_ascii_digit() {
+                    n = n * 10 + c[j].to_digit(10).unwrap();
+                    j += 1;
+                }
+                stops.push((n, out.chars().count() as u32));
+                match c.get(j) {
+                    Some(':') => {
+                        depth_closers += 1;
+                        i = j + 1;
+                    }
+                    Some('|') => {
+                        // A choice: its first option.
+                        let mut k = j + 1;
+                        while k < c.len() && c[k] != ',' && c[k] != '|' {
+                            out.push(c[k]);
+                            k += 1;
+                        }
+                        while k < c.len() && !(c[k] == '}' && c[k - 1] == '|') {
+                            k += 1;
+                        }
+                        i = k + 1;
+                    }
+                    _ => i = j + 1, // `${1}`
+                }
+            }
+            '}' if depth_closers > 0 => {
+                depth_closers -= 1;
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    // The first stop by number ($0, the end, last).
+    let first = stops.iter().filter(|(n, _)| *n > 0).min_by_key(|(n, _)| *n).or_else(|| stops.iter().find(|(n, _)| *n == 0));
+    (out, first.map(|(_, at)| *at))
 }
 
 /// Hover contents as Markdown: `MarkupContent | MarkedString | MarkedString[]`, where a
@@ -1014,6 +1147,34 @@ mod tests {
         assert_eq!(to_units(line, 14, Encoding::Utf16), 15);
         assert_eq!(from_units(line, 15, Encoding::Utf16), 14);
         assert_eq!(from_units(line, to_units(line, 13, Encoding::Utf8), Encoding::Utf8), 13);
+    }
+
+    #[test]
+    fn snippets_become_plain_text() {
+        assert_eq!(plain_snippet("\\frac{${1:num}}{$2}$0"), ("\\frac{num}{}".into(), Some(6)));
+        assert_eq!(plain_snippet("\\begin{${1|itemize,enumerate|}}"), ("\\begin{itemize}".into(), Some(7)));
+        assert_eq!(plain_snippet("cost \\$5 \\, x"), ("cost $5 \\, x".into(), None));
+        assert_eq!(plain_snippet("#figure($0)"), ("#figure()".into(), Some(8)));
+    }
+
+    #[test]
+    fn completions_from_a_list_or_with_edits() {
+        let docs: HashMap<PathBuf, (u64, String)> =
+            [(PathBuf::from("/d/a.tex"), (1, "See \\cref{fig:ti} and \\fra".to_string()))].into();
+        let mut lines = Lines::new(&docs);
+        let q = |col| Query { client: 1, op: LspOp::Completion, path: "/d/a.tex".into(), pos: Pos { line: 0, col } };
+        // texlab-like: a list with edits over the label typed so far.
+        let list = json!({ "isIncomplete": true, "items": [
+            { "label": "fig:tide", "kind": 18, "detail": "Figure 1",
+              "textEdit": { "range": { "start": { "line": 0, "character": 10 }, "end": { "line": 0, "character": 16 } }, "newText": "fig:tide" } }
+        ]});
+        let Response::Completions { items, incomplete } = convert(&q(16), &list, Encoding::Utf16, &mut lines) else { panic!() };
+        assert!(incomplete);
+        assert_eq!((items[0].text.as_str(), items[0].start.col, items[0].end.col, items[0].kind), ("fig:tide", 10, 16, 18));
+        // No edit: the word before the cursor is replaced; a snippet's cursor is kept.
+        let arr = json!([{ "label": "frac", "insertText": "frac{$1}{$2}", "insertTextFormat": 2 }]);
+        let Response::Completions { items, .. } = convert(&q(26), &arr, Encoding::Utf16, &mut lines) else { panic!() };
+        assert_eq!((items[0].text.as_str(), items[0].start.col, items[0].end.col, items[0].cursor), ("frac{}{}", 23, 26, Some(5)));
     }
 
     #[test]

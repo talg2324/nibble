@@ -722,6 +722,7 @@ impl Tab {
             diff: false,
             web: None,
             review: None,
+            wrap: None,
             transient: None,
         }
     }
@@ -1457,7 +1458,11 @@ impl App {
                 .notes(notes)
                 .into();
             // An agent picker or a card asking about lines, over the text.
-            self.ai_editor_layer(tab, ed)
+            let ed = self.ai_editor_layer(tab, ed);
+            match self.lsp_missing_bar(tab) {
+                Some(bar) => column![bar, ed].into(),
+                None => ed,
+            }
         };
         if !tab.rendered {
             return editor();

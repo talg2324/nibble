@@ -149,8 +149,14 @@ impl App {
     /// Where line `line` (0-based) of `tab` starts, down from the editor's top; `None`: it is
     /// not in view.
     pub(in crate::app) fn ai_line_top(&self, tab: &Tab, line: usize) -> Option<f32> {
-        let row = line.checked_sub(tab.top)?;
-        (row < self.rows.max(1)).then_some(row as f32 * self.face.size * self.face.line_height)
+        // Lines past the screen are not counted (a line takes at least one row); with soft
+        // wrap, the lines above take as many rows as they wrap to.
+        let rows = self.rows.max(1);
+        if line.checked_sub(tab.top)? >= rows {
+            return None;
+        }
+        let row = tab.doc.screen_rows(tab.top, line);
+        (row < rows).then_some(row as f32 * self.face.size * self.face.line_height)
     }
 
     /// Where `card`'s lines are in `tab` now (see `Anchor`).

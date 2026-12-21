@@ -132,6 +132,10 @@ commands! {
     ToggleBeginnerMode => "toggle_beginner_mode", "Settings", "Beginner mode (shortcut cheat sheet)";
     ToggleFullscreen => "toggle_fullscreen",  "Window",    "Fullscreen";
     NewWindow       => "new_window",        "Window",    "New window: another project on this machine (picks its folder first)";
+    ToggleSoftWrap  => "toggle_soft_wrap",  "View",      "Soft wrap: long lines wrap at the pane's edge (this tab)";
+    TriggerCompletion => "trigger_completion", "Code",   "Suggest completions (from the language server)";
+    ShowInPdf       => "show_in_pdf",       "Code",      "Show in PDF: the compiled PDF at the cursor's spot (LaTeX, Typst)";
+    SortBibEntries  => "sort_bib_entries",  "Edit",      "Sort a .bib file's entries by citation key";
 }
 
 impl Command {

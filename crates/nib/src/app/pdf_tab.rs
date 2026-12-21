@@ -104,6 +104,8 @@ impl App {
                 Task::none()
             }
             Msg::Resized(size) => self.pdf_view().and_then(|v| v.resize(size)).map_or_else(Task::none, scroll),
+            // Back from another view (the Agents tab, another tab): where it was being read.
+            Msg::Shown(size) => self.pdf_view().map(|v| v.on_shown(size)).map_or_else(Task::none, scroll),
             Msg::Scrolled(viewport) => {
                 if let Some(v) = self.pdf_view() {
                     v.on_scrolled(viewport);
@@ -121,6 +123,20 @@ impl App {
                     v.set_hover(None);
                 }
                 Task::none()
+            }
+            Msg::Unmark => {
+                for v in self.tabs.iter_mut().filter_map(any_pdf) {
+                    v.mark = None;
+                }
+                Task::none()
+            }
+            // ⌘/Ctrl+click: the source of that spot.
+            Msg::Click if self.mods.command() => {
+                self.focus = Focus::Main;
+                match self.pdf_view().and_then(|v| v.hover_spot()) {
+                    Some((page, x, y)) => self.pdf_to_source(page, x, y),
+                    None => Task::none(),
+                }
             }
             Msg::Click => {
                 self.focus = Focus::Main;

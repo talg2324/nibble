@@ -326,6 +326,9 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("mod+shift+a", ToggleApps),
         ("mod+f", Find),
         ("mod+shift+p", CommandPalette),
+        ("alt+z", ToggleSoftWrap),
+        ("ctrl+space", TriggerCompletion),
+        ("mod+alt+j", ShowInPdf),
     ];
     if cfg!(target_os = "macos") {
         v.extend([

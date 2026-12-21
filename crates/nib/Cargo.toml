@@ -50,6 +50,7 @@ resvg = "0.45"
 raw-window-handle = "0.6"
 # Pictures of a page come from the browser as base64 (web/). Already in the tree.
 base64 = "0.22"
+flate2 = "1"
 
 
 [target.'cfg(unix)'.dependencies]

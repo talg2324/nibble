@@ -611,6 +611,28 @@ pub enum LspOp {
     Rename { new_name: String },
     /// Signature and docs of the symbol -> `Hover` (`None`: nothing to show)
     Hover,
+    /// What could be typed at the position -> `Completions`
+    Completion,
+}
+
+/// One suggestion of the language server's, ready to insert.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Completion {
+    pub label: String,
+    /// What it is (a signature, a bib entry's title…); may be empty.
+    pub detail: String,
+    /// The LSP `CompletionItemKind` (0: not given).
+    pub kind: u8,
+    /// What the typed text is matched against.
+    pub filter: String,
+    /// The server's order.
+    pub sort: String,
+    /// Replaces `start..end` (snippets already made plain text).
+    pub text: String,
+    pub start: Pos,
+    pub end: Pos,
+    /// Where the cursor goes, in chars from the start of `text` (`None`: after it).
+    pub cursor: Option<u32>,
 }
 
 /// What the language server says about a symbol.
@@ -983,6 +1005,8 @@ pub enum Response {
     RenameRange(Option<(Pos, Pos, String)>),
     Edits(Vec<FileEdit>),
     Hover(Option<HoverInfo>),
+    /// `incomplete`: typing more should ask again rather than only narrow these.
+    Completions { items: Vec<Completion>, incomplete: bool },
     Git(GitInfo),
     GitDetails {
         /// Newest first.
@@ -1160,6 +1184,13 @@ pub enum ServerNotify {
     AiEvent {
         id: AiId,
         event: AiEvent,
+    },
+    /// A language server could not be started (not installed, most often): `msg` says how to
+    /// install it on the daemon's machine. Sent once per server, on the first file it would serve.
+    LspMissing {
+        server: String,
+        extensions: Vec<String>,
+        msg: String,
     },
     /// Free-form log line surfaced in the client's status bar / log.
     Log {

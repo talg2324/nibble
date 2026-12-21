@@ -26,6 +26,7 @@ mod links;
 mod math;
 mod media;
 mod pdf;
+mod synctex;
 mod preview;
 mod recent;
 mod selectable;
@@ -286,6 +287,7 @@ fn main() -> Result<()> {
             beginner_mode: cfg.editor.beginner_mode,
             blame: cfg.editor.blame,
             diff_split: cfg.editor.diff_split,
+            soft_wrap: cfg.editor.soft_wrap.clone(),
             offer_languages: !cfg.editor.languages_offered,
             theme_cfg: cfg.theme.clone(),
             lsp: cfg

@@ -5,6 +5,7 @@
 
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use helix_core::history::{History, State};
+use crate::wrap;
 use helix_core::{Assoc, Range, Rope, RopeSlice, Selection, Tendril, Transaction};
 use nib_syntax::LiveSyntax;
 use std::path::PathBuf;
@@ -39,8 +40,11 @@ pub struct Document {
     history: History,
     pending: Option<(Transaction, State, Instant)>,
     saved_revision: usize,
-    /// Preferred visual column for vertical movement.
+    /// Preferred visual column for vertical movement (with soft wrap: the cell in the row).
     goal_col: Option<usize>,
+    /// Soft wrap: lines are cut into rows this many cells wide (`None`: not wrapped). Set by
+    /// the view, which knows its width.
+    pub wrap_cols: Option<usize>,
     /// Bumped on every text change (edits, undo, redo); lets derived views know when to refresh.
     version: u64,
 }
@@ -82,6 +86,7 @@ impl Document {
             pending: None,
             saved_revision: 0,
             goal_col: None,
+            wrap_cols: None,
             version: 0,
         }
     }
@@ -778,6 +783,9 @@ impl Document {
     }
 
     pub fn move_vertical(&mut self, lines: isize, extend: bool) {
+        if let Some(w) = self.wrap_cols {
+            return self.move_rows(lines, extend, w);
+        }
         let text = self.text.slice(..);
         let tab = self.tab_width;
         let goal = self
@@ -799,14 +807,90 @@ impl Document {
         });
     }
 
+    /// Up / down by screen rows of wrapped lines, keeping the cell in the row.
+    fn move_rows(&mut self, rows: isize, extend: bool, width: usize) {
+        let tab = self.tab_width;
+        let x_of = |t: RopeSlice, pos: usize| {
+            let lr = wrap::line_rows(t, t.char_to_line(pos), Some(width), tab);
+            lr.x_of(lr.row_of(pos), visual_col(t, pos, tab))
+        };
+        let goal = self.goal_col.unwrap_or_else(|| x_of(self.text.slice(..), self.selection.primary().head));
+        self.goal_col = Some(goal);
+        self.move_each(extend, true, |t, r, g| {
+            let x = g.unwrap_or_else(|| x_of(t, r.head));
+            let last = t.len_lines() - 1;
+            let mut line = t.char_to_line(r.head);
+            let mut lr = wrap::line_rows(t, line, Some(width), tab);
+            let mut row = lr.row_of(r.head);
+            for _ in 0..rows.unsigned_abs() {
+                if rows > 0 {
+                    if row + 1 < lr.count() {
+                        row += 1;
+                    } else if line < last {
+                        line += 1;
+                        lr = wrap::line_rows(t, line, Some(width), tab);
+                        row = 0;
+                    } else {
+                        return t.len_chars();
+                    }
+                } else if row > 0 {
+                    row -= 1;
+                } else if line > 0 {
+                    line -= 1;
+                    lr = wrap::line_rows(t, line, Some(width), tab);
+                    row = lr.count() - 1;
+                } else {
+                    return 0;
+                }
+            }
+            char_at_visual_col(t, line, lr.vcol_at(row, x), tab)
+        });
+    }
+
+    /// Line `line`'s screen rows (one when soft wrap is off).
+    pub fn line_rows(&self, line: usize) -> wrap::LineRows {
+        wrap::line_rows(self.text.slice(..), line, self.wrap_cols, self.tab_width)
+    }
+
+    /// Screen rows taken by lines `from..to` (`to - from` without soft wrap; 0 if `to <= from`).
+    pub fn screen_rows(&self, from: usize, to: usize) -> usize {
+        let to = to.min(self.text.len_lines());
+        if self.wrap_cols.is_none() || to <= from {
+            return to.saturating_sub(from);
+        }
+        (from..to).map(|l| self.line_rows(l).count()).sum()
+    }
+
+    /// Which screen row of its line `pos` is on (0 without soft wrap).
+    pub fn row_in_line(&self, pos: usize) -> usize {
+        if self.wrap_cols.is_none() {
+            return 0;
+        }
+        self.line_rows(self.text.char_to_line(pos.min(self.text.len_chars()))).row_of(pos)
+    }
+
+    /// Cells from the text's left edge (before horizontal scrolling) to `pos`, whose visual
+    /// column in its line is `vcol`.
+    pub fn col_in_row(&self, pos: usize, vcol: usize) -> usize {
+        if self.wrap_cols.is_none() {
+            return vcol;
+        }
+        let lr = self.line_rows(self.text.char_to_line(pos.min(self.text.len_chars())));
+        lr.x_of(lr.row_of(pos), vcol)
+    }
+
     pub fn move_line_start(&mut self, extend: bool) {
+        let (wrap, tab) = (self.wrap_cols, self.tab_width);
         self.move_each(extend, false, |t, r, _| {
-            let ls = t.line_to_char(t.char_to_line(r.head));
-            let first = ls
-                + t.line(t.char_to_line(r.head))
-                    .chars()
-                    .take_while(|c| *c == ' ' || *c == '\t')
-                    .count();
+            let line = t.char_to_line(r.head);
+            // A wrapped row's start first, unless the cursor is there or in the line's first row.
+            let lr = wrap::line_rows(t, line, wrap, tab);
+            let row = lr.row_of(r.head);
+            if row > 0 && r.head != lr.starts[row] {
+                return lr.starts[row];
+            }
+            let ls = t.line_to_char(line);
+            let first = ls + t.line(line).chars().take_while(|c| *c == ' ' || *c == '\t').count();
             if r.head == first {
                 ls
             } else {
@@ -816,7 +900,17 @@ impl Document {
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
-        self.move_each(extend, false, |t, r, _| line_end(t, t.char_to_line(r.head)));
+        let (wrap, tab) = (self.wrap_cols, self.tab_width);
+        self.move_each(extend, false, |t, r, _| {
+            let line = t.char_to_line(r.head);
+            let end = line_end(t, line);
+            // A wrapped row's end first (before the space it breaks after), then the line's.
+            let lr = wrap::line_rows(t, line, wrap, tab);
+            match lr.starts.get(lr.row_of(r.head) + 1) {
+                Some(&next) if r.head + 1 < next => next - 1,
+                _ => end,
+            }
+        });
     }
 
     pub fn move_doc(&mut self, end: bool, extend: bool) {

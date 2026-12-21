@@ -4,7 +4,9 @@ mod clicks;
 mod code;
 mod comment;
 mod compile;
+mod complete;
 mod connection;
+mod context_menu;
 mod control;
 mod diff;
 mod drop;
@@ -12,12 +14,14 @@ mod forward;
 mod git;
 mod palette;
 mod panel;
+mod pdf_sync;
 mod pdf_tab;
 mod peek;
 mod plan;
 mod review;
 mod search;
 mod apps;
+mod bibsort;
 mod serve;
 mod settings;
 mod ssh;
@@ -130,6 +134,10 @@ pub enum Message {
     Apps(apps::Msg),
     /// A result in the definitions / references list was clicked.
     PickerOpen(usize),
+    /// The editor's right-click menu.
+    Menu(context_menu::Msg),
+    /// Hide the "language server not found" bar for this server (until it is needed again).
+    LspMissingDismiss(String),
     /// The mouse rested long enough: show, replace or close the hover popup (if `seq` is current).
     HoverDue(u64),
     /// The mouse went onto (`true`) or off the hover popup.
@@ -222,6 +230,10 @@ enum Pending {
     /// The PDF a compile writes, shown as tab `tab`'s preview.
     /// `show`: after the user's own build (the preview opens the first time).
     CompiledPdf { tab: u64, show: bool },
+    /// A `.synctex.gz`, read for a jump between source and PDF.
+    Synctex { tab: u64, ask: pdf_sync::Ask },
+    /// A file an open source includes, read for a ⌘/Ctrl+click in the PDF.
+    SyncFile { path: String, gen: u64 },
     /// Where the compilers are, for Settings → Languages.
     Which,
 }
@@ -283,6 +295,8 @@ pub struct Tab {
     web: Option<u32>,
     /// A Word document or a PDF as `nib_doc` reads it: its comments and changes (`review.rs`).
     review: Option<review::Review>,
+    /// Soft wrap switched on or off for this tab (`None`: as `[editor] soft_wrap` says).
+    wrap: Option<bool>,
     /// Opened in passing (a file looked at from the tree, a jump): the next such open takes its
     /// place while it is untouched, and its name is in italics. The document version it opened
     /// at; an edit, or opening it in a tab of its own, keeps it.
@@ -504,6 +518,8 @@ pub struct App {
     /// Beginner mode: shortcut cheat sheet at the far right.
     beginner: bool,
     blame: blame::State,
+    /// `[editor] soft_wrap`: extensions whose lines wrap.
+    soft_wrap: Vec<String>,
     settings: settings::State,
     tabs: Vec<Tab>,
     active: usize,
@@ -560,6 +576,8 @@ pub struct App {
     /// The window is in the background (another app has focus): git is not polled then.
     away: bool,
     code: code::State,
+    /// Files the open Typst / LaTeX sources include, read for a ⌘/Ctrl+click in the PDF.
+    sync_src: pdf_sync::Sources,
     search: search::State,
     /// The command palette, while it is open.
     palette: Option<palette::Palette>,
@@ -580,6 +598,8 @@ pub struct Init {
     pub blame: bool,
     /// `[editor] diff_split`.
     pub diff_split: bool,
+    /// `[editor] soft_wrap`.
+    pub soft_wrap: Vec<String>,
     /// Open Settings → Languages on startup (`[editor] languages_offered` not set yet).
     pub offer_languages: bool,
     pub theme_cfg: ThemeConfig,
@@ -617,6 +637,7 @@ impl App {
             beginner_mode,
             blame,
             diff_split,
+            soft_wrap,
             offer_languages,
             theme_cfg,
             launch,
@@ -655,6 +676,7 @@ impl App {
             theme,
             icons,
             tab_width,
+            soft_wrap,
             face: Typeface { font: settings::font_for(font.as_deref()), size: font_size, line_height },
             preview_zoom: 1.0,
             font_name: font,
@@ -702,6 +724,7 @@ impl App {
             syntax_wait: false,
             headless,
             code: Default::default(),
+            sync_src: Default::default(),
             search: Default::default(),
             palette: None,
         };
@@ -895,6 +918,8 @@ impl App {
         self.ai_sync();
         self.terms_sync();
         self.sync_watch();
+        self.wrap_sync();
+        self.complete_follow();
         let derived = self.refresh_derived();
         let task = Task::batch([task, derived, self.sync_preview(), self.pdf_tick(), self.syntax_follow()]);
         crate::timing::report("update", &name, t0.elapsed(), nib_proto::timing::SLOW_UI);
@@ -971,6 +996,15 @@ impl App {
             }
             Message::Focused => self.on_focused(),
             Message::View(ev @ (ViewEvent::Hover { .. } | ViewEvent::HoverEnd)) => self.on_hover(ev),
+            Message::View(ViewEvent::RightClick { line, col, at, area }) => {
+                self.hover_reset();
+                self.focus = Focus::Main;
+                self.search.open = false;
+                if !self.editing() {
+                    return Task::none();
+                }
+                self.open_context_menu(line, col, at, area)
+            }
             Message::View(ev) => {
                 if !matches!(ev, ViewEvent::Resized { .. }) {
                     self.hover_reset();
@@ -979,10 +1013,15 @@ impl App {
                     self.focus = Focus::Main;
                     self.code.picker = None;
                     self.code.rename = None;
+                    self.code.menu = None;
                     self.search.open = false;
                     self.ai_editor_clicked();
                 }
                 self.on_view(ev);
+                // Alt+click: the same spot in the compiled PDF.
+                if matches!(ev, ViewEvent::Click { jump: false, extend: false, double: false, .. }) && self.mods.alt() && self.tab().is_some_and(|t| t.out.is_some()) {
+                    return self.show_in_pdf();
+                }
                 if matches!(ev, ViewEvent::Click { jump: true, extend: false, .. }) {
                     return self.exec(Command::GoToDefinition);
                 }
@@ -1076,6 +1115,11 @@ impl App {
             Message::Ssh(m) => self.on_ssh_msg(m),
             Message::Apps(m) => self.on_apps_msg(m),
             Message::PickerOpen(i) => self.picker_open(i),
+            Message::Menu(m) => self.on_context_menu(m),
+            Message::LspMissingDismiss(server) => {
+                self.code.missing_dismissed.insert(server);
+                Task::none()
+            }
             Message::HoverDue(seq) => self.hover_due(seq),
             Message::HoverPopup(over) => self.hover_popup(over),
             Message::Search(m) => self.on_search_msg(m),
@@ -1123,6 +1167,10 @@ impl App {
         let (id, result) = match m {
             ServerMsg::Response { id, result } => (id, result),
             ServerMsg::Notify(ServerNotify::Log { msg, .. }) => return self.flash_info(msg),
+            ServerMsg::Notify(ServerNotify::LspMissing { server, extensions, msg }) => {
+                self.lsp_missing(server, extensions, msg);
+                return Task::none();
+            }
             ServerMsg::Notify(ServerNotify::Pong { seq }) => {
                 if let Some(d) = crate::transport::pong(seq) {
                     crate::timing::report("ping", "nibd", d, nib_proto::timing::SLOW_RPC);
@@ -1238,6 +1286,8 @@ impl App {
             (Pending::Search { seq }, result) => self.on_search_results(seq, result),
             (Pending::Compile { tab, lang }, result) => self.on_compiled(tab, lang, result),
             (Pending::CompiledPdf { tab, show }, result) => self.on_compiled_pdf(tab, show, result),
+            (Pending::Synctex { tab, ask }, result) => self.on_synctex(tab, ask, result),
+            (Pending::SyncFile { path, gen }, result) => self.on_sync_file(path, gen, result),
             (Pending::Which, result) => self.on_which(result),
             (Pending::Serve { call, quiet }, result) => self.on_serve(call, quiet, result),
             (Pending::GitDetails, result) => self.on_git_details(result),
@@ -1853,6 +1903,11 @@ impl App {
         if self.focus == Focus::Main && self.code.modal() {
             return self.code_key(chord, text);
         }
+        if self.focus == Focus::Main && self.editing() {
+            if let Some(t) = self.complete_key(&chord) {
+                return t;
+            }
+        }
         if let Some(t) = self.ai_plan_send_key(chord) {
             return t;
         }
@@ -1936,6 +1991,7 @@ impl App {
                     tab.doc.type_char(c);
                 }
                 self.follow_cursor();
+                return self.complete_typed(&t);
             }
         }
         Task::none()
@@ -2093,6 +2149,18 @@ impl App {
                 return Task::none();
             }
             TogglePreview => return self.toggle_preview(),
+            SortBibEntries if self.editing() => return self.sort_bib(),
+            TriggerCompletion if self.editing() => return self.complete_ask(),
+            ShowInPdf if self.editing() => return self.show_in_pdf(),
+            ToggleSoftWrap if self.editing() => {
+                let on = !self.wraps(self.active);
+                if let Some(t) = self.tabs.get_mut(self.active) {
+                    t.wrap = Some(on);
+                }
+                self.wrap_sync();
+                self.follow_cursor();
+                return self.flash_info(if on { "soft wrap on (this tab)" } else { "soft wrap off (this tab)" });
+            }
             ToggleComments | DocView => return self.review_command(c),
             Paste => return crate::clipboard::read().map(Message::Pasted),
             NavigateBack | NavigateForward => return self.navigate(c == NavigateForward),
@@ -2284,11 +2352,55 @@ impl App {
         iced::exit()
     }
 
+    /// Whether tab `i` wraps its lines: switched for the tab, else by `[editor] soft_wrap`.
+    fn wraps(&self, i: usize) -> bool {
+        let Some(t) = self.tabs.get(i) else { return false };
+        t.wrap.unwrap_or_else(|| {
+            let ext = t.doc.path.as_deref().and_then(std::path::Path::extension).and_then(|e| e.to_str()).unwrap_or("");
+            t.media.is_none() && self.soft_wrap.iter().any(|w| w.eq_ignore_ascii_case(ext))
+        })
+    }
+
+    /// The active tab's wrap width follows the editor's (the view reports it on every resize).
+    fn wrap_sync(&mut self) {
+        let want = self.wraps(self.active);
+        // A cell for the cursor after the last character, and the scrollbar's strip.
+        let cols = self.cols.saturating_sub(2).max(8);
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let w = (want && self.cols > 0).then_some(cols);
+        if t.doc.wrap_cols != w {
+            t.doc.wrap_cols = w;
+            if w.is_some() {
+                t.left = 0;
+            }
+        }
+    }
+
     fn follow_cursor(&mut self) {
         let (rows, cols) = (self.rows, self.cols);
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let (line, col) = tab.doc.cursor_line_col();
         let so = 3.min(rows.saturating_sub(1) / 2);
+        if tab.doc.wrap_cols.is_some() {
+            // Rows, not lines: the cursor's row and `so` rows below it fit under the top line.
+            if line < tab.top + so {
+                tab.top = line.saturating_sub(so);
+            }
+            let head = tab.doc.selection.primary().head;
+            let mut used = tab.doc.row_in_line(head) + 1 + so;
+            let mut top = line;
+            while top > tab.top {
+                let n = tab.doc.line_rows(top - 1).count();
+                if used + n > rows.max(1) {
+                    break;
+                }
+                used += n;
+                top -= 1;
+            }
+            tab.top = top;
+            tab.left = 0;
+            return;
+        }
         if line < tab.top + so {
             tab.top = line.saturating_sub(so);
         } else if line + so >= tab.top + rows {
@@ -2302,9 +2414,11 @@ impl App {
     }
 
     fn on_view(&mut self, ev: ViewEvent) {
-        if let ViewEvent::Resized { rows, cols } = ev {
+        if let ViewEvent::Resized { rows, cols, area, cell } = ev {
             self.rows = rows;
             self.cols = cols;
+            self.code.view_area = area;
+            self.code.cell = cell;
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
@@ -2336,7 +2450,7 @@ impl App {
                 tab.left = (tab.left as f32 + cols.round()).max(0.0) as usize;
             }
             ViewEvent::ScrollTo { top } => tab.top = top.min(doc.text.len_lines().saturating_sub(1)),
-            ViewEvent::Resized { .. } | ViewEvent::Hover { .. } | ViewEvent::HoverEnd => {}
+            ViewEvent::Resized { .. } | ViewEvent::Hover { .. } | ViewEvent::HoverEnd | ViewEvent::RightClick { .. } => {}
         }
     }
 
@@ -2846,6 +2960,7 @@ mod tests {
             beginner_mode: false,
             blame: true,
             diff_split: true,
+            soft_wrap: vec!["tex".into(), "typ".into()],
             offer_languages: false,
             theme_cfg: Default::default(),
             lsp: vec![],
@@ -3758,6 +3873,9 @@ mod tests {
         assert!(a.passive_status().unwrap().ends_with("→ page 2"));
         let _ = a.update(Message::Pdf(Msg::Click));
         assert_eq!(pdf(&a)["page"], 2);
+        // Shown again after another view covered it (the Agents tab): still on page 2.
+        let _ = a.update(Message::Pdf(Msg::Shown(iced::Size::new(246.0, 200.0))));
+        assert_eq!(pdf(&a)["page"], 2);
         // The outline toggles with the preview key.
         assert_eq!(pdf(&a)["outline_open"], true);
         let _ = a.update(Message::Control(Command::TogglePreview));
@@ -3789,6 +3907,76 @@ mod tests {
             end: Pos { line, col: c1 },
             line_text: text.into(),
         }
+    }
+
+    #[test]
+    fn completion_opens_on_a_backslash_narrows_and_inserts() {
+        let mut a = app();
+        a.code.lsp_extensions.insert("tex".into());
+        open_text(&mut a, "paper.tex", "");
+        type_str(&mut a, "\\");
+        let (id, op) = lsp_pending(&a);
+        assert_eq!(op, LspOp::Completion);
+        let item = |label: &str, text: &str, cursor| nib_proto::Completion {
+            label: label.into(),
+            detail: String::new(),
+            kind: 3,
+            filter: label.into(),
+            sort: label.into(),
+            text: text.into(),
+            start: Pos { line: 0, col: 0 },
+            end: Pos { line: 0, col: 1 },
+            cursor,
+        };
+        let items = vec![item("\\section", "\\section{}", Some(9)), item("\\frac", "\\frac{}{}", Some(6))];
+        answer(&mut a, id, Response::Completions { items, incomplete: false });
+        assert_eq!(a.completion_labels(), ["\\frac", "\\section"]);
+        // Typing narrows (asking nothing more); Enter inserts the server's text and cursor.
+        type_str(&mut a, "fr");
+        assert!(!a.pending.values().any(|p| matches!(p, Pending::Lsp { .. })));
+        assert_eq!(a.completion_labels(), ["\\frac"]);
+        tap(&mut a, "enter");
+        assert_eq!(a.doc().unwrap().text.to_string(), "\\frac{}{}");
+        assert_eq!(a.doc().unwrap().cursor_line_col(), (0, 6));
+        assert!(a.completion_labels().is_empty());
+        // Esc closes it; a non-word character too.
+        type_str(&mut a, " \\");
+        let (id, _) = lsp_pending(&a);
+        answer(&mut a, id, Response::Completions { items: vec![item("\\frac", "\\frac", None)], incomplete: false });
+        tap(&mut a, "esc");
+        assert!(a.completion_labels().is_empty());
+        // (typed where the insert left the cursor: in the first braces)
+        assert_eq!(a.doc().unwrap().text.to_string(), "\\frac{ \\}{}");
+    }
+
+    #[test]
+    fn a_missing_language_server_is_said_above_its_files() {
+        let mut a = app();
+        open_text(&mut a, "paper.tex", "x\n");
+        let msg = "texlab not found: install it for latex files with `brew install texlab`".to_string();
+        let _ = a.on_server(ServerMsg::Notify(ServerNotify::LspMissing { server: "latex".into(), extensions: vec!["tex".into(), "bib".into()], msg }));
+        let t = a.tab().unwrap();
+        assert!(a.lsp_missing_bar(t).is_some());
+        let _ = a.update(Message::LspMissingDismiss("latex".into()));
+        assert!(a.lsp_missing_bar(a.tab().unwrap()).is_none());
+        open_text(&mut a, "notes.py", "x\n");
+        assert!(a.lsp_missing_bar(a.tab().unwrap()).is_none());
+    }
+
+    #[test]
+    fn soft_wrap_by_extension_and_per_tab() {
+        let mut a = app();
+        let area = iced::Rectangle { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+        let _ = a.update(Message::View(ViewEvent::Resized { rows: 10, cols: 20, area, cell: iced::Size::new(8.0, 16.0) }));
+        open_text(&mut a, "paper.tex", "The tide pool holds small crabs and anemones today.\nx\n");
+        assert_eq!(a.doc().unwrap().wrap_cols, Some(18));
+        // Down moves a screen row, not a line.
+        tap(&mut a, "down");
+        assert_eq!(a.doc().unwrap().cursor_line_col().0, 0);
+        let _ = a.update(Message::Control(Command::ToggleSoftWrap));
+        assert_eq!(a.doc().unwrap().wrap_cols, None);
+        open_text(&mut a, "main.py", "x = 1\n");
+        assert_eq!(a.doc().unwrap().wrap_cols, None);
     }
 
     #[test]
