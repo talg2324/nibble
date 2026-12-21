@@ -213,6 +213,14 @@ fn rank_paths(q: &str, entries: &[TreeEntry]) -> Vec<Suggest> {
     hits.into_iter().take(MAX_PATHS).map(|(.., e)| Suggest::Path { path: e.path.clone(), dir: e.dir }).collect()
 }
 
+/// Lines `from`–`to` of `text` (1-based, both included), as they are, line breaks and all.
+pub(in crate::app) fn cut_lines(text: &helix_core::Rope, (from, to): (u32, u32)) -> String {
+    let n = text.len_lines();
+    let a = (from.max(1) as usize - 1).min(n);
+    let b = (to as usize).clamp(a, n);
+    text.slice(text.line_to_char(a)..text.line_to_char(b)).to_string()
+}
+
 /// `q`'s characters appear in `s` in order.
 fn in_order(q: &str, s: &str) -> bool {
     let mut it = s.chars();
@@ -231,7 +239,8 @@ fn open_quote(input: &str) -> Option<usize> {
 }
 
 /// The paths a message's `@` mentions name, each once, without the punctuation after them. A
-/// path with spaces is quoted: `@"my file.gif"`.
+/// path with spaces is quoted: `@"my file.gif"`. A line range after it stays on it:
+/// `@a.rs:12-30`, `@"my file.rs":3` (see `split_lines`).
 pub(super) fn mentions(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut skip = 0;
@@ -244,6 +253,14 @@ pub(super) fn mentions(text: &str) -> Vec<String> {
             Some(q) => {
                 let Some(j) = q.find('"') else { continue };
                 skip = i + 2 + j + 1;
+                let range = line_suffix(&q[j + 1..]);
+                if !q[..j].is_empty() && !range.is_empty() {
+                    let m = format!("{}{range}", &q[..j]);
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                    continue;
+                }
                 &q[..j]
             }
             None => after.split(char::is_whitespace).next().unwrap_or("").trim_end_matches([',', ';', ':', '!', '?', ')', '"', '\'', '`', '.']),
@@ -253,6 +270,50 @@ pub(super) fn mentions(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The `:12` or `:12-30` at the start of `s`, if one is there (else empty).
+fn line_suffix(s: &str) -> &str {
+    let Some(rest) = s.strip_prefix(':') else { return "" };
+    let digits = |t: &str| t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let a = digits(rest);
+    if a == 0 {
+        return "";
+    }
+    let mut end = 1 + a;
+    if let Some(r) = rest[a..].strip_prefix('-') {
+        let b = digits(r);
+        if b > 0 {
+            end += 1 + b;
+        }
+    }
+    &s[..end]
+}
+
+/// A mention's path and its line range: `a.rs:12-30` -> (`a.rs`, 12–30), `a.rs:7` -> (`a.rs`,
+/// 7–7), `a.rs` -> (`a.rs`, none). A range backwards is put the right way round.
+pub(in crate::app) fn split_lines(m: &str) -> (&str, Option<(u32, u32)>) {
+    let Some(i) = m.rfind(':') else { return (m, None) };
+    if i == 0 || line_suffix(&m[i..]).len() != m.len() - i {
+        return (m, None);
+    }
+    let range = &m[i + 1..];
+    let (a, b) = range.split_once('-').unwrap_or((range, range));
+    match (a.parse::<u32>(), b.parse::<u32>()) {
+        (Ok(a), Ok(b)) if a > 0 && b > 0 => (&m[..i], Some((a.min(b), a.max(b)))),
+        _ => (m, None),
+    }
+}
+
+/// How lines `from`–`to` of `path` are written in a message: `@path:12-30`, `@path:12` for
+/// one line, the path in quotes when it has spaces.
+pub(in crate::app) fn line_mention(path: &str, (from, to): (u32, u32)) -> String {
+    let range = if from == to { format!("{from}") } else { format!("{from}-{to}") };
+    if path.contains(char::is_whitespace) {
+        format!("@\"{path}\":{range}")
+    } else {
+        format!("@{path}:{range}")
+    }
 }
 
 /// `input` with the choice put in place of the word from `start`. A folder stays open (ends in
@@ -463,7 +524,7 @@ impl App {
             return None;
         }
         let mut failed = Vec::new();
-        for p in mentions(text).into_iter().filter(|p| p.to_ascii_lowercase().ends_with(".gif")) {
+        for p in mentions(text).into_iter().filter(|p| split_lines(p).1.is_none() && p.to_ascii_lowercase().ends_with(".gif")) {
             match super::Pic::from_file(&self.mention_path(&p)) {
                 Ok(pic) => self.ai.images.push(pic),
                 Err(e) => failed.push(e),
@@ -484,7 +545,7 @@ impl App {
                 let local = matches!(s.group, SkillGroup::Nib | SkillGroup::User);
                 let body = if local { std::fs::read_to_string(&s.path).ok() } else { None };
                 if !local || body.is_some() {
-                    attach.push(AiAttach { path: s.path.clone(), text: body, skill: Some(s.name.clone()) });
+                    attach.push(AiAttach { path: s.path.clone(), text: body, skill: Some(s.name.clone()), lines: None });
                     text = if arg.is_empty() { "Use the skill above.".to_string() } else { arg.to_string() };
                 }
             }
@@ -495,14 +556,22 @@ impl App {
             let local = matches!(s.group, SkillGroup::Nib | SkillGroup::User);
             let body = if local { std::fs::read_to_string(&s.path).ok() } else { None };
             if (!local || body.is_some()) && !attach.iter().any(|a: &AiAttach| a.skill.as_ref() == Some(&s.name)) {
-                attach.push(AiAttach { path: s.path.clone(), text: body, skill: Some(s.name.clone()) });
+                attach.push(AiAttach { path: s.path.clone(), text: body, skill: Some(s.name.clone()), lines: None });
             }
         }
-        attach.extend(mentions(&text).into_iter().map(|path| {
+        attach.extend(mentions(&text).into_iter().map(|m| {
+            if let (path, Some(lines)) = split_lines(&m) {
+                // Those lines as the editor has them (saved or not); not open: the daemon cuts them.
+                let abs = self.mention_path(path);
+                let open = self.tabs.iter().find(|t| t.doc.path.as_deref() == Some(abs.as_path()));
+                let text = open.map(|t| cut_lines(&t.doc.text, lines));
+                return AiAttach { path: path.to_string(), text, skill: None, lines: Some(lines) };
+            }
+            let path = m;
             let abs = self.mention_path(&path);
             let open = self.tabs.iter().find(|t| t.doc.is_modified() && t.doc.path.as_deref() == Some(abs.as_path()));
             let text = self.ai.dropped.get(&path).cloned().or_else(|| open.map(|t| t.doc.text.to_string()));
-            AiAttach { text, path, skill: None }
+            AiAttach { text, path, skill: None, lines: None }
         }));
         (text, attach)
     }
@@ -690,6 +759,22 @@ mod tests {
         let mut s = "@ap".to_string();
         complete(&mut s, 0, &Suggest::Path { path: "crates/nib/src/app.rs".into(), dir: false });
         assert_eq!(s, "@crates/nib/src/app.rs ");
+    }
+
+    #[test]
+    fn line_ranges_ride_on_mentions() {
+        assert_eq!(mentions("why @a.rs:12-30, and @\"my f.rs\":3?"), ["a.rs:12-30", "my f.rs:3"]);
+        assert_eq!(split_lines("a.rs:12-30"), ("a.rs", Some((12, 30))));
+        assert_eq!(split_lines("a.rs:7"), ("a.rs", Some((7, 7))));
+        assert_eq!(split_lines("a.rs:30-12"), ("a.rs", Some((12, 30))), "backwards is turned round");
+        assert_eq!(split_lines("a.rs"), ("a.rs", None));
+        assert_eq!(split_lines("a.rs:0"), ("a.rs:0", None));
+        assert_eq!(split_lines("C:x"), ("C:x", None));
+        assert_eq!(line_mention("src/a.rs", (4, 4)), "@src/a.rs:4");
+        assert_eq!(line_mention("my f.rs", (1, 9)), "@\"my f.rs\":1-9");
+        let rope = helix_core::Rope::from("one\ntwo\nthree");
+        assert_eq!(cut_lines(&rope, (2, 3)), "two\nthree");
+        assert_eq!(cut_lines(&rope, (3, 99)), "three");
     }
 
     #[test]

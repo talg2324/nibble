@@ -318,6 +318,8 @@ pub fn default_bindings() -> Vec<(&'static str, Command)> {
         ("mod+shift+]", NextAgent),
         ("mod+shift+[", PrevAgent),
         ("mod+shift+n", NewAgent),
+        ("mod+l", SendToAgent),
+        ("mod+k", AskAgentHere),
         ("mod+shift+h", AgentHistory),
         ("ctrl+.", Panic),
         ("mod+shift+r", ToggleSsh), // R for remote

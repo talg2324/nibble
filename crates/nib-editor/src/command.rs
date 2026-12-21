@@ -116,6 +116,8 @@ commands! {
     NextAgent       => "next_agent",        "Agents",    "Next agent";
     PrevAgent       => "prev_agent",        "Agents",    "Previous agent";
     NewAgent        => "new_agent",         "Agents",    "New agent";
+    SendToAgent     => "send_to_agent",     "Agents",    "Send the selection (or line) to an agent: into its message box";
+    AskAgentHere    => "ask_agent_here",    "Agents",    "Ask an agent about the selection (or line), here in the file";
     StopAgent       => "stop_agent",        "Agents",    "Stop what the shown agent is doing (it stays, with its conversation)";
     KillAgent       => "kill_agent",        "Agents",    "Kill the agent's conversation (a local model is unloaded)";
     FoldAgents      => "fold_agents",       "Agents",    "Fold the agent list: one agent at a time";

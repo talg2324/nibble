@@ -38,6 +38,16 @@ pub fn expand(root: &Path, text: &str, attach: &[AiAttach]) -> String {
             continue;
         }
         let abs = root.join(rel);
+        if let Some(lines) = a.lines {
+            match &a.text {
+                Some(t) => x.excerpt(rel, lines, t),
+                None => match fs::read(&abs) {
+                    Ok(b) if !is_binary(&b) => x.excerpt(rel, lines, &cut_lines(&String::from_utf8_lossy(&b), lines)),
+                    _ => {}
+                },
+            }
+            continue;
+        }
         match (&a.text, fs::metadata(&abs)) {
             (Some(t), _) => {
                 x.file(rel, Contents::Text(t.as_bytes()));
@@ -67,15 +77,15 @@ struct Expander<'a> {
     out: String,
     /// Bytes of contents still allowed.
     budget: usize,
-    /// Files already in (a file can be named and also be in a named folder).
-    seen: HashSet<PathBuf>,
+    /// Files already in (a file can be named and also be in a named folder), and line ranges.
+    seen: HashSet<(PathBuf, Option<(u32, u32)>)>,
 }
 
 impl Expander<'_> {
     /// One file, whole or cut at `FILE_MAX` / what's left of the budget. `false`: it didn't fit
     /// at all.
     fn file(&mut self, rel: &str, contents: Contents) -> bool {
-        if !self.seen.insert(self.root.join(rel)) {
+        if !self.seen.insert((self.root.join(rel), None)) {
             return true;
         }
         let bytes = match contents {
@@ -110,6 +120,24 @@ impl Expander<'_> {
         true
     }
 
+    /// Lines `from`–`to` of a file (`@path:12-30`): `body` is those lines alone.
+    fn excerpt(&mut self, rel: &str, (from, to): (u32, u32), body: &str) {
+        if !self.seen.insert((self.root.join(rel), Some((from, to)))) || self.budget == 0 {
+            return;
+        }
+        let keep = utf8_cut(body.as_bytes(), body.len().min(FILE_MAX).min(self.budget));
+        self.budget -= keep;
+        let range = if from == to { from.to_string() } else { format!("{from}-{to}") };
+        let _ = write!(self.out, "<file path=\"{rel}\" lines=\"{range}\">\n{}", &body[..keep]);
+        if !body[..keep].ends_with('\n') {
+            self.out.push('\n');
+        }
+        if keep < body.len() {
+            let _ = writeln!(self.out, "… (cut: the first {} of {})", kib(keep), kib(body.len()));
+        }
+        self.out.push_str("</file>\n\n");
+    }
+
     /// A folder: the names directly in it (a folder's with a `/`).
     fn folder(&mut self, rel: &str, abs: &Path) {
         let mut names: Vec<String> = fs::read_dir(abs)
@@ -133,6 +161,12 @@ impl Expander<'_> {
         self.out.push_str("</folder>\n\n");
     }
 }
+/// Lines `from`–`to` of `text` (1-based, both included), each with its line break.
+fn cut_lines(text: &str, (from, to): (u32, u32)) -> String {
+    let (from, to) = (from.max(1) as usize, to.max(from) as usize);
+    text.split_inclusive('\n').skip(from - 1).take(to + 1 - from).collect()
+}
+
 /// A NUL in the first few KiB, or text that isn't UTF-8 there.
 fn is_binary(b: &[u8]) -> bool {
     let head = &b[..b.len().min(8192)];
@@ -169,7 +203,7 @@ mod tests {
     }
 
     fn att(path: &str) -> AiAttach {
-        AiAttach { path: path.into(), text: None, skill: None }
+        AiAttach { path: path.into(), text: None, skill: None, lines: None }
     }
 
     #[test]
@@ -191,7 +225,7 @@ mod tests {
         assert!(out.contains("<file path=\"logo.png\" note=\"binary, 7 B, not included\"/>"), "{out}");
 
         // The editor's text wins over the disk's.
-        let unsaved = AiAttach { path: "notes.md".into(), text: Some("edited".into()), skill: None };
+        let unsaved = AiAttach { path: "notes.md".into(), text: Some("edited".into()), skill: None, lines: None };
         assert!(expand(root, "x", &[unsaved]).contains("<file path=\"notes.md\">\nedited\n</file>"));
     }
 
@@ -200,10 +234,25 @@ mod tests {
         let dir = tmp("skill");
         fs::create_dir_all(dir.join("s")).unwrap();
         fs::write(dir.join("s/SKILL.md"), "---\nname: s\n---\nDo it this way.\n").unwrap();
-        let disk = AiAttach { path: "s/SKILL.md".into(), text: None, skill: Some("s".into()) };
+        let disk = AiAttach { path: "s/SKILL.md".into(), text: None, skill: Some("s".into()), lines: None };
         assert_eq!(expand(&dir, "go", &[disk]), "<skill name=\"s\">\nDo it this way.\n</skill>\n\ngo");
-        let sent = AiAttach { path: "nib-x".into(), text: Some("---\nname: nib-x\n---\nBody".into()), skill: Some("nib-x".into()) };
+        let sent = AiAttach { path: "nib-x".into(), text: Some("---\nname: nib-x\n---\nBody".into()), skill: Some("nib-x".into()), lines: None };
         assert!(expand(&dir, "go", &[sent]).starts_with("<skill name=\"nib-x\">\nBody\n</skill>"));
+    }
+
+    #[test]
+    fn a_line_range_is_only_those_lines() {
+        let dir = tmp("lines");
+        fs::write(dir.join("a.rs"), "one\ntwo\nthree\nfour\n").unwrap();
+        let range = |lines, text: Option<&str>| AiAttach { path: "a.rs".into(), text: text.map(Into::into), skill: None, lines: Some(lines) };
+        let out = expand(&dir, "why", &[range((2, 3), None)]);
+        assert_eq!(out, "why\n\n<file path=\"a.rs\" lines=\"2-3\">\ntwo\nthree\n</file>");
+        // One line; the editor's text as sent; the whole file and a range of it both go in.
+        let out = expand(&dir, "x", &[range((4, 4), Some("edited four")), att("a.rs")]);
+        assert!(out.contains("<file path=\"a.rs\" lines=\"4\">\nedited four\n</file>"), "{out}");
+        assert!(out.contains("<file path=\"a.rs\">\none\n"), "{out}");
+        assert_eq!(cut_lines("a\nb\nc", (3, 9)), "c");
+        assert_eq!(cut_lines("a\nb\nc", (0, 1)), "a\n");
     }
 
     #[test]

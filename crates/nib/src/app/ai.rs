@@ -19,9 +19,11 @@ mod compose;
 mod follow;
 mod history;
 mod ink;
+mod inline;
 mod question;
 mod review;
 pub(in crate::app) mod select;
+mod send_to;
 mod stage;
 mod wait;
 
@@ -712,6 +714,14 @@ pub struct Panel {
     menu_memo: compose::MenuMemo,
     /// Text selected with the mouse in the shown chat (see `select`).
     pub(in crate::app) feed_sel: select::FeedSel,
+    /// The agent picker open under lines of a file (`send_to`).
+    send_to: Option<send_to::Picker>,
+    /// The card asking about lines, per file tab (by its id; `inline`).
+    cards: HashMap<u64, inline::Card>,
+    /// The card of the tab in front has the keyboard.
+    card_focus: bool,
+    /// Chat keys, the one last sent a message first: the picker's order.
+    recent: Vec<u64>,
 }
 
 impl Default for Panel {
@@ -765,6 +775,10 @@ impl Default for Panel {
             local_skills: Vec::new(),
             menu_memo: Default::default(),
             feed_sel: Default::default(),
+            send_to: None,
+            cards: HashMap::new(),
+            card_focus: false,
+            recent: Vec::new(),
         }
     }
 }
@@ -977,6 +991,16 @@ fn needs_login(msg: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    /// The agent picked for lines of a file (`send_to`).
+    SendTo(send_to::Pick),
+    /// The card in the file (`inline`): clicked, brought back, closed, its agent to pick, the
+    /// agents tab on its agent, a paste into it.
+    CardFocus,
+    CardShow,
+    CardClose,
+    CardPick,
+    CardOpen,
+    CardPasted(Option<String>),
     Toggle,
     Close,
     NewChat,
@@ -1625,6 +1649,8 @@ impl App {
                 self.focus = Focus::Ai;
             }
             Msg::Select(i) => self.ai_select(i),
+            Msg::SendTo(pick) => return self.ai_send_to_pick(pick),
+            m @ (Msg::CardFocus | Msg::CardShow | Msg::CardClose | Msg::CardPick | Msg::CardOpen | Msg::CardPasted(_)) => return self.on_card_msg(m),
             Msg::NewAgent => return self.ai_new_agent(),
             // In the history tab the kill shortcut deletes the selected conversation.
             Msg::Kill(_) if self.ai_history_front() => return self.ai_history_delete_selected(),
@@ -2991,6 +3017,8 @@ impl App {
             None => (text, shown),
         };
         self.ai.turns.push(Turn { pictures, ..Turn::new(Who::User, shown) });
+        let key = self.ai.key;
+        self.ai_touch(key);
         // A message is to the agent: its whole chat again.
         self.ai.thread = None;
         self.ai.busy = true;

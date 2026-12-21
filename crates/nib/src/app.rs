@@ -980,6 +980,7 @@ impl App {
                     self.code.picker = None;
                     self.code.rename = None;
                     self.search.open = false;
+                    self.ai_editor_clicked();
                 }
                 self.on_view(ev);
                 if matches!(ev, ViewEvent::Click { jump: true, extend: false, .. }) {
@@ -1840,6 +1841,12 @@ impl App {
         if self.palette.is_some() {
             return self.palette_key(chord, text);
         }
+        if let Some(t) = self.ai_send_to_key(chord, text.as_deref()) {
+            return t;
+        }
+        if let Some(t) = self.ai_card_key(chord, text.as_deref()) {
+            return t;
+        }
         if self.search.open {
             return self.search_key(chord, text);
         }
@@ -2031,6 +2038,8 @@ impl App {
                 return Task::none();
             }
             NewAgent => return self.ai_new_agent(),
+            SendToAgent => return self.ai_send_to_open(false),
+            AskAgentHere => return self.ai_send_to_open(true),
             KillAgent if self.ai.shown() => return self.on_ai_msg(ai::Msg::Kill(self.ai_current())),
             KillAgent => return Task::none(),
             StopAgent if self.ai.shown() => {

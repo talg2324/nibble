@@ -1449,12 +1449,15 @@ impl App {
             let (errors, notes) = self.compile_marks(tab);
             marks.extend(errors);
             marks.extend_from_slice(self.search_marks(tab));
-            EditorView::new(&tab.doc, th, tab.top, tab.left, self.face, Message::View)
+            marks.extend(self.ai_card_marks(tab));
+            let ed = EditorView::new(&tab.doc, th, tab.top, tab.left, self.face, Message::View)
                 .marks(marks)
                 .tag(tag)
                 .blame(self.blame_shown(tab.id))
                 .notes(notes)
-                .into()
+                .into();
+            // An agent picker or a card asking about lines, over the text.
+            self.ai_editor_layer(tab, ed)
         };
         if !tab.rendered {
             return editor();

@@ -538,7 +538,20 @@ impl App {
         self.ai.open = true;
         self.ai.front = true;
         self.focus = Focus::Ai;
-        let i = match self.ai.chats.iter().position(Chat::blank) {
+        let i = self.ai_blank_chat();
+        self.ai.cur = i;
+        if self.ai.pick_model {
+            return self.ai_pick();
+        }
+        // Straight to the message box: the chat starts on the assistants known (once they are).
+        self.ai.picking = false;
+        self.ai_recheck()
+    }
+
+    /// A blank chat to start an agent in, with the assistant and model picked last: the blank one
+    /// there is, or a new one at the end of the list. Its index; nothing is shown or focused.
+    pub(super) fn ai_blank_chat(&mut self) -> usize {
+        match self.ai.chats.iter().position(Chat::blank) {
             // It may have been seeded before the last thinking level / system prompt was set.
             Some(i) => {
                 let c = std::mem::take(&mut self.ai.chats[i]);
@@ -557,14 +570,7 @@ impl App {
                 self.ai.chats.push(chat);
                 self.ai.chats.len() - 1
             }
-        };
-        self.ai.cur = i;
-        if self.ai.pick_model {
-            return self.ai_pick();
         }
-        // Straight to the message box: the chat starts on the assistants known (once they are).
-        self.ai.picking = false;
-        self.ai_recheck()
     }
 
     /// A new agent with `draft` already in its message box, the caret at its end, for the user

@@ -1612,6 +1612,10 @@ pub struct AiAttach {
     /// goes before the message, without its frontmatter.
     #[serde(default)]
     pub skill: Option<String>,
+    /// Only these lines of the file (1-based, both ends included): `@path:12-30`. `text`, when
+    /// given, is those lines alone; `None`: they are cut from the file on disk.
+    #[serde(default)]
+    pub lines: Option<(u32, u32)>,
 }
 
 /// Where a skill comes from, in the `/` menu's order.
